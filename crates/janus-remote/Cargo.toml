@@ -1,0 +1,33 @@
+[package]
+name = "janus-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+janus-core = { path = "../janus-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+blake3.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+parking_lot.workspace = true
+# QUIC transport
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+# LAN discovery
+mdns-sd = "0.11"
+# used for integrity mtime + trash on remote writes
+filetime = "0.2"
+trash = "5"
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { version = "1", features = ["full", "test-util"] }

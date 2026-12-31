@@ -1,0 +1,10 @@
+[package]
+name = "janus-gui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "janus"
+path = "src/main.rs"
+
+[dependencies]

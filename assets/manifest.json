@@ -1,0 +1,21 @@
+{
+  "name": "Janus",
+  "palette": {
+    "background": "#0B081A",
+    "coral": "#FF4B72",
+    "amber": "#FF9900",
+    "violet": "#7B2CBF",
+    "aqua": "#00F5D4"
+  },
+  "targets": {
+    "windows": ["svg/janus-icon.svg", "svg/janus-mark.svg"],
+    "macos": ["svg/janus-icon.svg", "svg/tray/tray-idle.svg"],
+    "linux": ["svg/janus-icon.svg", "svg/tray/tray-idle.svg"]
+  },
+  "trayStates": [
+    "idle",
+    "syncing",
+    "synced",
+    "warning"
+  ]
+}
