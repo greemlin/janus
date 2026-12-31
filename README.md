@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="dist/png/janus-128.png" width="96" alt="Janus"/>
+<img src="dist/png/janus-128.png?v=021" width="96" alt="Janus"/>
 
 # Janus
 
@@ -10,14 +10,14 @@ Two panels, like Midnight Commander. Sync them 1:1 or one-way, locally or to
 another computer running Janus — with a live preview before anything is written
 and safe, atomic copies.
 
-![Janus main window](docs/screenshots/01-main.png)
+![Janus main window](docs/screenshots/01-main.png?v=021)
 
 </div>
 
 <div align="center">
 
-<img src="docs/screenshots/02-preview.png" width="48%" alt="Preview of changes before anything is written"/>
-<img src="docs/screenshots/03-host.png" width="48%" alt="Host this device: pairing code and shared folders"/>
+<img src="docs/screenshots/02-preview.png?v=021" width="48%" alt="Preview of changes before anything is written"/>
+<img src="docs/screenshots/03-host.png?v=021" width="48%" alt="Host this device: pairing code and shared folders"/>
 
 </div>
 
@@ -90,9 +90,9 @@ is shared by default, and the host checks every request.
 ## Also included
 
 - **Your IP address and port** in the Host window, with Copy buttons.
-- **Speed limits** for upload and download ([screenshot](docs/screenshots/05-limits.png)).
+- **Speed limits** for upload and download ([screenshot](docs/screenshots/05-limits.png?v=021)).
 - **Telegram chat** by private link (needs the relay bot running; see the manual).
-- **File names in every common language** ([screenshot](docs/screenshots/07-languages.png)).
+- **File names in every common language** ([screenshot](docs/screenshots/07-languages.png?v=021)).
 
 ## Good to know
 
