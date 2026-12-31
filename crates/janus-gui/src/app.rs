@@ -11,6 +11,7 @@ use std::sync::Arc;
 use janus_core::model::{ActionKind, CompareOptions, Direction, SyncMode, SyncPlan, TreeSnapshot};
 use janus_core::progress::{Progress, RunControl};
 use janus_remote::identity::{fingerprint, Identity};
+use janus_remote::limit::Limits;
 use janus_remote::pairing::{default_trust_path, PairingManager, TrustStore};
 use janus_remote::permissions::Access;
 use janus_remote::protocol::ShareInfo;
@@ -145,6 +146,16 @@ pub struct JanusApp {
     updated: bool,
     comparing: bool,
     show_log: bool,
+    /// Local addresses (true = VPN) and the public one.
+    ips: (Vec<(std::net::Ipv4Addr, bool)>, Option<std::net::Ipv4Addr>),
+    limits: Arc<Limits>,
+    /// Upload and download limits in MB/s; 0 means unlimited.
+    limit_mb: (f64, f64),
+    show_limits: bool,
+    show_chat: bool,
+    chat_bot: Option<String>,
+    chat_link: Option<String>,
+    chat_loading: bool,
 
     left: PanelState,
     right: PanelState,
@@ -185,6 +196,10 @@ impl JanusApp {
         let browser = janus_remote::discovery::watch(peers.clone(), move || wake.request_repaint()).ok();
         let utx = tx.clone();
         std::thread::spawn(move || utx.send(Event::Update(crate::update::check())));
+        find_addresses(tx.clone());
+        let limit_mb = load_limits();
+        let limits = Arc::new(Limits::default());
+        set_limits(&limits, limit_mb);
         let rt = tokio::runtime::Builder::new_multi_thread()
                         .enable_all()
             .build()
@@ -221,6 +236,14 @@ impl JanusApp {
             updated: false,
             comparing: false,
             show_log: false,
+            ips: (crate::net::local_ips(), None),
+            limits,
+            limit_mb,
+            show_limits: false,
+            show_chat: false,
+            chat_bot: None,
+            chat_link: None,
+            chat_loading: false,
             left,
             right,
             mode: SyncMode::OneWayUpdate,
@@ -311,7 +334,7 @@ impl JanusApp {
         let code = Some(self.remote.code.trim().to_string()).filter(|c| !c.is_empty());
         self.remote.connecting = true;
         self.remote.status = format!("Connecting to {addr}...");
-        worker::connect(&self.rt, self.tx.clone(), addr, code, self.identity.clone(), self.device_name.clone());
+        worker::connect(&self.rt, self.tx.clone(), addr, code, self.identity.clone(), self.device_name.clone(), self.limits.clone());
     }
 
     fn disconnect_remote(&mut self) {
@@ -346,6 +369,7 @@ impl JanusApp {
         }
         ctx.trust = parking_lot::Mutex::new(TrustStore::load(&trust_path));
         ctx.trust_path = Some(trust_path);
+        ctx.limits = self.limits.clone();
         ctx.pairing = Arc::new(PairingManager::new(Default::default()));
         // Folders you shared before stay shared the next time you host.
         if let Some(s) = std::fs::read(shares_path()).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
@@ -448,11 +472,18 @@ impl JanusApp {
                     self.host.advertiser = janus_remote::discovery::Advertiser::advertise(&self.device_name, &self.identity.device_id(), port).ok();
                     self.host.endpoint = Some(ep);
                     self.host.running = true;
+                    find_addresses(self.tx.clone());
                     self.host.status = format!("Visible on this network as \u{201c}{}\u{201d} · {addr} (UDP)", self.device_name);
                 }
                 Event::HostFailed(e) => {
                     self.host.running = false;
                     self.host.status = format!("Could not start: {e}");
+                }
+                Event::Addresses(local, public) => self.ips = (local, public),
+                Event::ChatBot(b) => {
+                    self.chat_loading = false;
+                    if let (Some(b), None) = (&b, &self.chat_link) { self.chat_link = Some(crate::net::chat_link(b)); }
+                    self.chat_bot = b;
                 }
                 Event::Update(Ok(v)) => self.update = v,
                 Event::Update(Err(e)) => self.log(e),
@@ -466,6 +497,23 @@ impl JanusApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
     }
+}
+
+fn find_addresses(tx: Tx) {
+    std::thread::spawn(move || tx.send(Event::Addresses(crate::net::local_ips(), crate::net::public_ip())));
+}
+
+fn limits_path() -> PathBuf {
+    janus_remote::config_dir().join("limits.json")
+}
+
+fn load_limits() -> (f64, f64) {
+    std::fs::read(limits_path()).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+}
+
+fn set_limits(l: &Limits, (up, down): (f64, f64)) {
+    l.up.set((up.max(0.0) * 1048576.0) as u64);
+    l.down.set((down.max(0.0) * 1048576.0) as u64);
 }
 
 fn shares_path() -> PathBuf {
@@ -496,6 +544,8 @@ impl eframe::App for JanusApp {
         if self.host.show_window {
             self.host_window(ctx);
         }
+        if self.show_limits { self.limits_window(ctx); }
+        if self.show_chat { self.chat_window(ctx); }
         if self.show_log {
             let mut open = true;
             egui::Window::new("  Activity and problems").open(&mut open).default_width(560.0).default_height(260.0).show(ctx, |ui| {
@@ -553,6 +603,14 @@ impl JanusApp {
                         }
                         if ui.checkbox(&mut self.exact_content, RichText::new("Exact").small()).on_hover_text("Also compare file contents (BLAKE3). Slower, but certain.").changed() { self.plan = None; }
                         ui.add_space(8.0);
+                        if ui.add(egui::Button::new("Chat").rounding(Rounding::same(8.0))).on_hover_text("Private Telegram chat with the other person").clicked() {
+                            self.show_chat = !self.show_chat;
+                            if self.show_chat && self.chat_bot.is_none() && !self.chat_loading {
+                                self.chat_loading = true;
+                                let tx = self.tx.clone();
+                                std::thread::spawn(move || tx.send(Event::ChatBot(crate::net::chat_bot())));
+                            }
+                        }
                         let host_label = if self.host.running { "⇄ Hosting" } else { "⇄ Host" };
                         let host_col = if self.host.running { theme::CLAY } else { theme::PANEL_ALT };
                         if ui.add(egui::Button::new(RichText::new(host_label).color(theme::TEXT))
@@ -828,6 +886,8 @@ impl JanusApp {
                         .small().monospace().color(theme::LIME));
                 });
                 ui.separator();
+                self.address_rows(ui);
+                ui.separator();
 
                 // Start / listen controls
                 ui.horizontal(|ui| {
@@ -941,6 +1001,87 @@ impl JanusApp {
         self.host.show_window = open;
     }
 
+    /// The addresses to read out or paste to the other person.
+    fn address_rows(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("YOUR IP ADDRESS").small().strong().color(theme::SAGE));
+        let port = self.host.bind_addr.rsplit(':').next().unwrap_or("9777").to_string();
+        let mut rows: Vec<(std::net::Ipv4Addr, &str)> = self.ips.0.iter().map(|(a, vpn)| (*a, if *vpn { "VPN" } else { "same network" })).collect();
+        if let Some(p) = self.ips.1 { rows.push((p, "internet")); }
+        for (ip, kind) in rows {
+            let addr = format!("{ip}:{port}");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&addr).strong().color(theme::LIME));
+                ui.label(RichText::new(kind).small().color(theme::TEXT_DIM));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Copy").clicked() { ui.output_mut(|o| o.copied_text = addr.clone()); }
+                });
+            });
+        }
+        if self.ips.1.is_some() {
+            ui.label(RichText::new(format!("The internet address works only if your router forwards UDP port {port}.")).small().color(theme::TEXT_DIM));
+        }
+    }
+
+    fn limits_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("  Speed limits").open(&mut open).resizable(false).default_width(330.0).show(ctx, |ui| {
+            ui.label(RichText::new("For syncing with another computer. Changes apply at once, even during a sync.").small().color(theme::TEXT_DIM));
+            ui.add_space(4.0);
+            let mut changed = false;
+            for (label, v) in [("Upload", &mut self.limit_mb.0), ("Download", &mut self.limit_mb.1)] {
+                ui.horizontal(|ui| {
+                    let mut on = *v > 0.0;
+                    ui.allocate_ui_with_layout(egui::vec2(130.0, 26.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(130.0);
+                        if ui.checkbox(&mut on, format!("Limit {}", label.to_lowercase())).changed() { *v = if on { 5.0 } else { 0.0 }; changed = true; }
+                    });
+                    if on {
+                        changed |= ui.add(egui::DragValue::new(v).range(0.1..=10_000.0).speed(0.1).max_decimals(1).suffix(" MB/s")).changed();
+                    } else {
+                        ui.label(RichText::new("No limit").small().color(theme::TEXT_DIM));
+                    }
+                });
+            }
+            if changed {
+                set_limits(&self.limits, self.limit_mb);
+                if let Ok(d) = serde_json::to_vec(&self.limit_mb) { let _ = std::fs::write(limits_path(), d); }
+            }
+        });
+        self.show_limits = open;
+    }
+
+    fn chat_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        egui::Window::new("  Telegram chat").open(&mut open).resizable(false).default_width(430.0).show(ctx, |ui| {
+            if self.chat_loading {
+                ui.horizontal(|ui| { ui.spinner(); ui.label("Preparing your link..."); });
+                return;
+            }
+            let (Some(bot), Some(link)) = (self.chat_bot.clone(), self.chat_link.clone()) else {
+                ui.label("The chat service cannot be reached right now. Close this window and try again later.");
+                return;
+            };
+            ui.label("Send this link to the other person. You both open it and press Start. That is all: whatever one writes, the other receives.");
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(&link).small().color(theme::LIME)).wrap());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if accent_button(ui, "Open in Telegram", theme::CLAY, true).clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(&link)); }
+                if accent_button(ui, "Copy link", theme::SAND, true).clicked() { ui.output_mut(|o| o.copied_text = link.clone()); }
+                if ui.button("New link").clicked() { self.chat_link = Some(crate::net::chat_link(&bot)); }
+            });
+            ui.label(RichText::new("The link admits two people, so keep it private. Messages pass through the Janus bot; do not send passwords.").small().color(theme::TEXT_DIM));
+        });
+        self.show_chat = open;
+    }
+
+    fn limits_button(&mut self, ui: &mut egui::Ui) {
+        let f = |v: f64| if v > 0.0 { format!("{v:.1}") } else { "-".into() };
+        let (up, down) = self.limit_mb;
+        let label = if up > 0.0 || down > 0.0 { format!("Limit: up {} / down {} MB/s", f(up), f(down)) } else { "Speed limits".into() };
+        if ui.button(label).clicked() { self.show_limits = !self.show_limits; }
+    }
+
     fn status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status")
             .frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(14.0, 8.0)))
@@ -958,6 +1099,7 @@ impl JanusApp {
                     ui.separator();
 
                     if let Some(exec) = &self.exec {
+                        let mut toggle = false;
                         let p = &exec.progress;
                         let frac = p.fraction();
                         ui.add(egui::ProgressBar::new(frac)
@@ -986,12 +1128,18 @@ impl JanusApp {
                                 } else if ui.button("‖ Pause").clicked() {
                                     exec.control.pause();
                                 }
+                                toggle = ui.button("Speed limits").clicked();
                             }
                         });
+                        if toggle { self.show_limits = !self.show_limits; }
                     } else {
                         ui.label(RichText::new(self.last_summary.as_deref().unwrap_or("Ready")).small());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().color(theme::TEXT_DIM));
+                            if let Some((ip, _)) = self.ips.0.first().copied() {
+                                if ui.button(RichText::new(format!("My IP {ip}")).small()).on_hover_text("Click to copy").clicked() { ui.output_mut(|o| o.copied_text = ip.to_string()); }
+                            }
+                            self.limits_button(ui);
                             if ui.button("Activity").clicked() { self.show_log = !self.show_log; }
                             if self.updated {
                                 if accent_button(ui, "Restart to finish update", theme::CLAY, true).clicked() { crate::update::restart(&self.exe); }

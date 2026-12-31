@@ -1764,6 +1764,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "janus-bot"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "janus-core"
 version = "0.2.0"
 dependencies = [
@@ -1792,12 +1803,14 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "if-addrs",
  "image",
  "janus-core",
  "janus-remote",
  "mdns-sd",
  "parking_lot",
  "quinn",
+ "rand 0.8.8",
  "rfd",
  "self-replace",
  "semver",
@@ -4078,6 +4091,8 @@ dependencies = [
  "once_cell",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "url",
  "webpki-roots 0.26.11",
 ]

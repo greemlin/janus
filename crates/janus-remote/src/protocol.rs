@@ -20,7 +20,7 @@ pub const CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_FRAME: u32 = 8 * 1024 * 1024;
 
 /// Protocol version for forward-compatibility checks during the handshake.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Info about a share exposed to a peer (never reveals the real host path).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,7 +107,7 @@ pub enum Message {
         share: String,
         rel: String,
         /// Resume offset in bytes.
-        offset: u64,
+        offset: u64, limit: u64,
     },
     /// Sent before the chunks: total size and modified time.
     FileInfo {
@@ -135,7 +135,7 @@ pub enum Message {
     },
     /// Host's answer to a PutFile: offset to resume from (0 if fresh).
     PutReady {
-        offset: u64,
+        offset: u64, limit: u64,
     },
     PutResult {
         ok: bool,

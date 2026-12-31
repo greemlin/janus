@@ -10,10 +10,12 @@
 //! * [`session`] — host request handler and client API, with mutual auth.
 //! * [`transport`] — encrypted QUIC transport.
 //! * [`sync`] — runs a whole plan against a remote share, with reconnects.
+//! * [`limit`] — upload and download bandwidth limits.
 //! * [`discovery`] — mDNS LAN discovery.
 
 pub mod discovery;
 pub mod identity;
+pub mod limit;
 pub mod pairing;
 pub mod permissions;
 pub mod protocol;

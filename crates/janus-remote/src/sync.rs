@@ -2,6 +2,7 @@
 //! (right): several files in flight, pause/cancel, reconnect and resume.
 
 use crate::identity::{DeviceId, Identity};
+use crate::limit::{Bucket, Limits};
 use crate::session::Client;
 use crate::transport::quic::{self, BiStream};
 use janus_core::execute::{ExecError, ExecReport};
@@ -26,6 +27,9 @@ pub struct RemoteSession {
     conn: tokio::sync::Mutex<quinn::Connection>,
     pub server_id: DeviceId,
     pub server_name: String,
+    /// This computer's bandwidth limits; may be changed during a sync.
+    pub limits: Arc<Limits>,
+    peer_down: Arc<Bucket>,
 }
 
 async fn dial(ep: &quinn::Endpoint, addr: &str) -> anyhow::Result<quinn::Connection> {
@@ -49,7 +53,7 @@ async fn login(conn: &quinn::Connection, id: &Identity, name: &str) -> anyhow::R
 impl RemoteSession {
     /// Connect. `known` says whether we already paired with that host; otherwise
     /// (or if the host forgot us) a pairing code is required.
-    pub async fn connect(addr: &str, identity: Identity, name: &str, code: Option<&str>, known: impl Fn(&DeviceId) -> bool) -> anyhow::Result<Self> {
+    pub async fn connect(addr: &str, identity: Identity, name: &str, code: Option<&str>, limits: Arc<Limits>, known: impl Fn(&DeviceId) -> bool) -> anyhow::Result<Self> {
         let endpoint = quic::client_endpoint()?;
         let conn = dial(&endpoint, addr).await?;
         let mut c = login(&conn, &identity, name).await?;
@@ -57,7 +61,7 @@ impl RemoteSession {
             let code = code.ok_or_else(|| anyhow::anyhow!("not paired yet: enter the pairing code shown on the other computer"))?;
             c.pair(code).await?;
         }
-        Ok(Self { addr: addr.into(), endpoint, identity, name: name.into(), server_id: c.server_id, server_name: c.server_name.clone(), conn: tokio::sync::Mutex::new(conn) })
+        Ok(Self { limits, peer_down: Default::default(), addr: addr.into(), endpoint, identity, name: name.into(), server_id: c.server_id, server_name: c.server_name.clone(), conn: tokio::sync::Mutex::new(conn) })
     }
 
     /// Open a fresh authenticated stream, reconnecting if necessary.
@@ -69,7 +73,8 @@ impl RemoteSession {
             }
             g.clone()
         };
-        let c = login(&conn, &self.identity, &self.name).await?;
+        let mut c = login(&conn, &self.identity, &self.name).await?;
+        (c.limits, c.peer_down) = (self.limits.clone(), self.peer_down.clone());
         anyhow::ensure!(c.server_id == self.server_id, "a different computer answered at this address");
         anyhow::ensure!(c.trusted, "this computer is no longer paired");
         Ok(c)
@@ -109,7 +114,11 @@ pub async fn execute_remote(
                 progress.begin(&a.rel);
                 let mut attempt = 0;
                 let res = loop {
-                    let r = one(&session, &mut client, &share, a, &root, &remote, &control, &progress).await;
+                    let r = tokio::select! {
+                        r = one(&session, &mut client, &share, a, &root, &remote, &control, &progress) => r,
+                        // A low bandwidth limit must not delay Cancel.
+                        _ = cancelled(&control) => Err(anyhow::anyhow!("cancelled")),
+                    };
                     match r {
                         Ok(n) => break Ok(n),
                         Err(e) => {
@@ -140,6 +149,11 @@ pub async fn execute_remote(
     }
     report.cancelled = control.is_cancelled();
     report
+}
+
+async fn cancelled(c: &RunControl) {
+    while !c.is_cancelled() { tokio::time::sleep(Duration::from_millis(100)).await; }
+    tokio::time::sleep(Duration::from_millis(500)).await;
 }
 
 async fn wait(c: &RunControl) -> bool {

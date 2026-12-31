@@ -31,6 +31,8 @@ sha2 = "0.10"
 semver = "1"
 self-replace = "1"
 mdns-sd = "0.11"
+if-addrs = "0.13"
+rand.workspace = true
 
 [build-dependencies]
 # Embeds the Windows application icon into the .exe

@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "crates/janus-core",
     "crates/janus-remote",
-    "crates/janus-gui",
+    "crates/janus-gui", "crates/janus-bot",
 ]
 
 [workspace.package]

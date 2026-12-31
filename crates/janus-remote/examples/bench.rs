@@ -30,7 +30,7 @@ async fn main() {
         let ep = quic::server_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = ep.local_addr().unwrap().to_string();
         tokio::spawn(quic::serve(ep, ctx));
-        let ses = Arc::new(RemoteSession::connect(&addr, Identity::generate(), "c", Some(&code), |_| false).await.unwrap());
+        let ses = Arc::new(RemoteSession::connect(&addr, Identity::generate(), "c", Some(&code), Default::default(), |_| false).await.unwrap());
         let (p, snap, _) = plan(&src, &rem);
         let t = Instant::now();
         let r = execute_remote(ses, "s".into(), Arc::new(p), &src, Arc::new(snap), RunControl::new(), Progress::new(1, 1)).await;

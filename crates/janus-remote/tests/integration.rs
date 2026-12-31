@@ -25,7 +25,7 @@ fn host(root: &Path, access: Access) -> (Arc<HostContext>, String, String) {
 }
 
 async fn join(addr: &str, code: &str) -> Arc<RemoteSession> {
-    Arc::new(RemoteSession::connect(addr, Identity::generate(), "Client", Some(code), |_| false).await.unwrap())
+    Arc::new(RemoteSession::connect(addr, Identity::generate(), "Client", Some(code), Default::default(), |_| false).await.unwrap())
 }
 
 async fn run(s: &Arc<RemoteSession>, local: &Path, mode: SyncMode, dir: Direction, prev: Option<&TreeSnapshot>) -> (janus_core::execute::ExecReport, TreeSnapshot) {
@@ -109,7 +109,7 @@ async fn pairing_rules() {
     let h = tempdir().unwrap();
     let (ctx, code, addr) = host(h.path(), Access::ReadWrite);
     let wrong = if code == "00000000" { "11111111" } else { "00000000" };
-    let go = |c: Option<String>| { let a = addr.clone(); async move { RemoteSession::connect(&a, Identity::generate(), "X", c.as_deref(), |_| false).await } };
+    let go = |c: Option<String>| { let a = addr.clone(); async move { RemoteSession::connect(&a, Identity::generate(), "X", c.as_deref(), Default::default(), |_| false).await } };
     assert!(go(None).await.is_err());
     assert!(go(Some(wrong.into())).await.is_err());
     assert!(ctx.trust.lock().list().is_empty());
@@ -139,4 +139,26 @@ async fn interrupted_transfers_resume_both_ways() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     s.client().await.unwrap().put_file("s", "up", &l.path().join("up"), &mut |_| true).await.unwrap();
     assert_eq!(fs::read(h.path().join("up")).unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bandwidth_limits_hold_on_both_computers() {
+    const MB: u64 = 1 << 20;
+    let (h, l) = (tempdir().unwrap(), tempdir().unwrap());
+    let (ctx, code, addr) = host(h.path(), Access::ReadWrite);
+    let s = join(&addr, &code).await;
+    // (who limits, direction of the copy)
+    for (i, dir) in [Direction::LeftToRight, Direction::LeftToRight, Direction::RightToLeft, Direction::RightToLeft].into_iter().enumerate() {
+        let b = [&s.limits.up, &ctx.limits.down, &s.limits.down, &ctx.limits.up][i];
+        let src = if dir == Direction::LeftToRight { l.path() } else { h.path() };
+        for n in 0..3 { fs::write(src.join(format!("{i}-{n}")), vec![i as u8; 2 * MB as usize]).unwrap(); }
+        b.set(4 * MB);
+        let t = std::time::Instant::now();
+        let (r, _) = run(&s, l.path(), SyncMode::OneWayUpdate, dir, None).await;
+        let secs = t.elapsed().as_secs_f64();
+        b.set(0);
+        assert_eq!((r.copied, r.errors.len()), (3, 0));
+        assert!((1.3..3.0).contains(&secs), "case {i}: 6 MB at 4 MB/s took {secs:.2}s");
+    }
+    assert_eq!(files(l.path()), files(h.path()));
 }

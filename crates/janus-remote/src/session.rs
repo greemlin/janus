@@ -18,6 +18,8 @@ use rand::RngCore;
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use std::sync::Arc;
+use std::collections::HashMap;
+use crate::limit::{Bucket, Limits};
 use tokio::io::{AsyncRead, AsyncWrite};
 use janus_core::model::{FileEntry, TreeSnapshot};
 
@@ -30,6 +32,10 @@ pub struct HostContext {
     pub pairing: Arc<PairingManager>,
     /// Optional path to persist the trust store after a successful pairing.
     pub trust_path: Option<PathBuf>,
+    /// This computer's bandwidth limits.
+    pub limits: Arc<Limits>,
+    /// Download limits announced by connected computers.
+    peer_down: Mutex<HashMap<DeviceId, Arc<Bucket>>>,
 }
 
 impl HostContext {
@@ -41,6 +47,8 @@ impl HostContext {
             trust: Mutex::new(TrustStore::default()),
             pairing: Arc::new(PairingManager::new(Default::default())),
             trust_path: None,
+            limits: Default::default(),
+            peer_down: Default::default(),
         }
     }
 }
@@ -143,9 +151,9 @@ async fn commit_partial(f: tokio::fs::File, partial: &Path, dest: &Path, ok: boo
 }
 
 /// Stream a file from `offset`, then its full hash. `tick` runs per chunk and
-/// may abort. Returns an error if the file changed meanwhile.
+/// may abort; `limits` are waited for before each chunk. Returns an error if the file changed meanwhile.
 async fn stream_out<S: AsyncWrite + Unpin>(
-    stream: &mut S, path: &Path, offset: u64, size: u64, mtime: (i64, u32), tick: &mut (dyn FnMut(u64) -> bool + Send),
+    stream: &mut S, path: &Path, offset: u64, size: u64, mtime: (i64, u32), limits: [&Bucket; 2], tick: &mut (dyn FnMut(u64) -> bool + Send),
 ) -> anyhow::Result<()> {
     let mut f = tokio::fs::File::open(path).await?;
     let mut h = hash_prefix(&mut f, offset).await?;
@@ -155,6 +163,7 @@ async fn stream_out<S: AsyncWrite + Unpin>(
         let n = f.read(&mut buf).await?;
         if n == 0 { break; }
         h.update(&buf[..n]);
+        for l in limits { l.take(n as u64).await; }
         write_msg(stream, &Message::FileChunk { data: buf[..n].to_vec() }).await?;
         sent += n as u64;
         anyhow::ensure!(tick(n as u64), "cancelled");
@@ -246,7 +255,10 @@ where
                     if !more { break; }
                 }
             }
-            Message::GetFile { share, rel, offset } => {
+            Message::GetFile { share, rel, offset, limit } => {
+                // Slow down here too: a receiver alone cannot stop data already on its way.
+                let theirs = ctx.peer_down.lock().entry(client_id).or_default().clone();
+                theirs.set(limit);
                 let meta = match ctx.shares.lock().resolve(&share, &rel, false).map_err(|e| e.to_string()) {
                     Ok(p) => std::fs::metadata(&p).map(|m| (p, m)).map_err(|e| e.to_string()),
                     Err(e) => Err(e),
@@ -255,7 +267,7 @@ where
                     Ok((p, m)) if m.is_file() && offset <= m.len() => {
                         let (size, mtime) = (m.len(), mtime_of(&m));
                         write_msg(s, &Message::FileInfo { size, mtime }).await?;
-                        if let Err(e) = stream_out(s, &p, offset, size, mtime, &mut |_| true).await {
+                        if let Err(e) = stream_out(s, &p, offset, size, mtime, [&ctx.limits.up, &theirs], &mut |_| true).await {
                             write_msg(s, &Message::Error { message: e.to_string() }).await?;
                         }
                     }
@@ -276,7 +288,7 @@ where
                     // Nothing is sent after a refusal, so the stream stays in step.
                     Err(e) => Err(e),
                     Ok((path, partial, (mut f, mut h, have))) => {
-                        write_msg(s, &Message::PutReady { offset: have }).await?;
+                        write_msg(s, &Message::PutReady { offset: have, limit: ctx.limits.down.rate() }).await?;
                         let mut failed: Option<String> = None;
                         let mut got = have;
                         let sum = loop {
@@ -284,6 +296,7 @@ where
                                 Message::FileChunk { data } => {
                                     got += data.len() as u64;
                                     if got > size { anyhow::bail!("peer sent more data than announced"); }
+                                    ctx.limits.down.take(data.len() as u64).await;
                                     h.update(&data);
                                     if failed.is_none() {
                                         if let Err(e) = f.write_all(&data).await { failed = Some(e.to_string()); }
@@ -375,6 +388,10 @@ pub struct Client<S> {
     pub server_id: DeviceId,
     pub server_name: String,
     pub trusted: bool,
+    /// This computer's bandwidth limits.
+    pub limits: Arc<Limits>,
+    /// The host's download limit, shared by all streams to it.
+    pub peer_down: Arc<Bucket>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
@@ -393,7 +410,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         let sig = identity.sign(&transcript("client", &server_nonce, &my_id, &server_id, &binding));
         write_msg(&mut stream, &Message::ClientAuth { sig: sig_to_vec(&sig) }).await?;
         match read_msg(&mut stream).await? {
-            Message::AuthResult { ok: true, trusted, .. } => Ok(Client { stream, binding, my_id, server_id, server_name, trusted }),
+            Message::AuthResult { ok: true, trusted, .. } => Ok(Client { stream, binding, my_id, server_id, server_name, trusted, limits: Default::default(), peer_down: Default::default() }),
             Message::AuthResult { message, .. } => anyhow::bail!(message),
             _ => anyhow::bail!("expected AuthResult"),
         }
@@ -456,7 +473,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         let mt = (e.mtime, e.mtime_nanos);
         let partial = partial_path(dest, &e.rel, e.size, mt);
         let (mut f, mut h, have) = open_partial(&partial, e.size).await?;
-        write_msg(&mut self.stream, &Message::GetFile { share: share.into(), rel: e.rel.clone(), offset: have }).await?;
+        write_msg(&mut self.stream, &Message::GetFile { share: share.into(), rel: e.rel.clone(), offset: have, limit: self.limits.down.rate() }).await?;
         match read_msg(&mut self.stream).await? {
             Message::FileInfo { size, mtime } if size == e.size && mtime == mt => {}
             Message::Error { message } => { drop(f); let _ = tokio::fs::remove_file(&partial).await; anyhow::bail!(message) }
@@ -470,6 +487,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
                 Message::FileChunk { data } => {
                     got += data.len() as u64;
                     anyhow::ensure!(got <= e.size, "remote sent too much data");
+                    self.limits.down.take(data.len() as u64).await;
                     h.update(&data);
                     f.write_all(&data).await?;
                     if !tick(data.len() as u64) { f.flush().await?; anyhow::bail!("cancelled"); }
@@ -490,12 +508,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         let (size, mtime) = (m.len(), mtime_of(&m));
         write_msg(&mut self.stream, &Message::PutFile { share: share.into(), rel: rel.into(), size, mtime }).await?;
         let offset = match read_msg(&mut self.stream).await? {
-            Message::PutReady { offset } if offset <= size => offset,
+            Message::PutReady { offset, limit } if offset <= size => { self.peer_down.set(limit); offset }
             Message::PutResult { message, .. } | Message::Error { message } => anyhow::bail!(message),
             _ => anyhow::bail!("unexpected put response"),
         };
         anyhow::ensure!(tick(offset), "cancelled");
-        stream_out(&mut self.stream, local, offset, size, mtime, tick).await?;
+        stream_out(&mut self.stream, local, offset, size, mtime, [&self.limits.up, &self.peer_down], tick).await?;
         self.expect_ok().await?;
         Ok(size)
     }

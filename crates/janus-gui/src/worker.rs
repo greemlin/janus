@@ -7,6 +7,7 @@ use janus_core::model::*;
 use janus_core::progress::{Progress, RunControl};
 use janus_core::scan::{scan, ScanOptions};
 use janus_remote::identity::{DeviceId, Identity};
+use janus_remote::limit::Limits;
 use janus_remote::pairing::{default_known_hosts_path, TrustStore, TrustedDevice};
 use janus_remote::protocol::ShareInfo;
 use janus_remote::session::{now_unix, HostContext};
@@ -39,6 +40,8 @@ pub enum Event {
     HostFailed(String),
     Update(Result<Option<String>, String>),
     Updated(Result<(), String>),
+    Addresses(Vec<(std::net::Ipv4Addr, bool)>, Option<std::net::Ipv4Addr>),
+    ChatBot(Option<String>),
 }
 
 /// Channel to the UI that also wakes it up.
@@ -123,12 +126,12 @@ pub fn start_execute(rt: &tokio::runtime::Runtime, tx: Tx, plan: SyncPlan, left:
     });
 }
 
-pub fn connect(rt: &tokio::runtime::Runtime, tx: Tx, addr: String, code: Option<String>, id: Identity, name: String) {
+pub fn connect(rt: &tokio::runtime::Runtime, tx: Tx, addr: String, code: Option<String>, id: Identity, name: String, limits: Arc<Limits>) {
     rt.spawn(async move {
         let path = default_known_hosts_path();
         let mut known = TrustStore::load(&path);
         let r: anyhow::Result<_> = async {
-            let s = RemoteSession::connect(&addr, id, &name, code.as_deref(), |d: &DeviceId| known.is_trusted(d)).await?;
+            let s = RemoteSession::connect(&addr, id, &name, code.as_deref(), limits, |d: &DeviceId| known.is_trusted(d)).await?;
             known.trust(TrustedDevice { id: s.server_id, name: s.server_name.clone(), paired_at: now_unix() });
             known.save(&path)?;
             let shares = s.client().await?.list_shares().await?;
