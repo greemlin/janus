@@ -14,6 +14,13 @@ and safe, atomic copies.
 
 </div>
 
+<div align="center">
+
+<img src="docs/screenshots/02-preview.png" width="48%" alt="Preview of changes before anything is written"/>
+<img src="docs/screenshots/03-host.png" width="48%" alt="Host this device: pairing code and shared folders"/>
+
+</div>
+
 ---
 
 ## What it does

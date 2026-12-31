@@ -531,7 +531,7 @@ impl JanusApp {
                         }
                         ui.checkbox(&mut self.exact_content, RichText::new("Exact (BLAKE3)").small());
                         ui.add_space(8.0);
-                        let host_label = if self.host.running { "🖧 Hosting" } else { "🖧 Host" };
+                        let host_label = if self.host.running { "⇄ Hosting" } else { "⇄ Host" };
                         let host_col = if self.host.running { theme::AQUA } else { theme::PANEL_ALT };
                         if ui.add(egui::Button::new(RichText::new(host_label).color(theme::TEXT))
                             .fill(host_col).rounding(Rounding::same(8.0))).clicked()
@@ -557,16 +557,11 @@ impl JanusApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(theme::BG).inner_margin(egui::Margin::same(12.0)))
             .show(ctx, |ui| {
-                let avail = ui.available_size();
-                let panel_w = (avail.x - 24.0) / 2.0;
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui(egui::vec2(panel_w, avail.y), |ui| {
-                        self.render_panel(ui, Side::Left);
-                    });
-                    ui.add_space(8.0);
-                    ui.allocate_ui(egui::vec2(panel_w, avail.y), |ui| {
-                        self.render_panel(ui, Side::Right);
-                    });
+                // Two equal columns; egui computes each column's width exactly,
+                // which is robust to content width and DPI scaling.
+                ui.columns(2, |columns| {
+                    self.render_panel(&mut columns[0], Side::Left);
+                    self.render_panel(&mut columns[1], Side::Right);
                 });
             });
     }
@@ -588,14 +583,14 @@ impl JanusApp {
                     };
                     ui.label(RichText::new(if is_left { "LEFT" } else { "RIGHT" }).small().color(theme::AQUA).strong());
                     ui.add_space(6.0);
-                    if ui.button("📂 Open").clicked() {
+                    if ui.button("⊞ Open").clicked() {
                         self.pick_folder(side);
                     }
                     if ui.button("⟳").on_hover_text("Rescan").clicked() {
                         self.rescan(side);
                     }
                     if !is_left {
-                        if ui.button("🌐 Remote").on_hover_text("Connect to a remote device").clicked() {
+                        if ui.button("◎ Remote").on_hover_text("Connect to a remote device").clicked() {
                             self.show_preview = false;
                         }
                     }
@@ -621,7 +616,7 @@ impl JanusApp {
                 {
                     let p = if is_left { &mut self.left } else { &mut self.right };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🔍").small());
+                        ui.label(RichText::new("⚲").small());
                         ui.add(egui::TextEdit::singleline(&mut p.filter).hint_text("filter…").desired_width(f32::INFINITY));
                     });
                 }
@@ -681,7 +676,7 @@ impl JanusApp {
                             let (rel, size, is_dir) = &rows[i];
                             let kind = action_map.as_ref().and_then(|m| m.get(rel.as_str()).copied());
                             row.col(|ui| {
-                                let icon = if *is_dir { "📁" } else { "📄" };
+                                let icon = if *is_dir { "▸" } else { "▫" };
                                 let color = kind.map(theme::action_color).unwrap_or(theme::TEXT);
                                 ui.label(RichText::new(format!("{icon} {rel}")).color(color));
                             });
@@ -851,7 +846,7 @@ impl JanusApp {
                         }
                         if let Some(code) = &self.host.active_code {
                             ui.label(RichText::new(code).heading().strong().color(theme::AMBER));
-                            if ui.button("⧉").on_hover_text("Copy").clicked() {
+                            if ui.button("❐").on_hover_text("Copy").clicked() {
                                 ui.output_mut(|o| o.copied_text = code.replace('-', ""));
                             }
                         }
@@ -866,7 +861,7 @@ impl JanusApp {
                         ui.add(egui::TextEdit::singleline(&mut self.host.new_share_name)
                             .desired_width(130.0).hint_text("share name (optional)"));
                         ui.checkbox(&mut self.host.new_share_rw, RichText::new("writable").small());
-                        if accent_button(ui, "📂 Add folder", theme::VIOLET, true).clicked() {
+                        if accent_button(ui, "⊞ Add folder", theme::VIOLET, true).clicked() {
                             self.add_share();
                         }
                     });
@@ -976,7 +971,7 @@ impl JanusApp {
                                 if ui.button("✖ Cancel").clicked() { exec.control.cancel(); }
                                 if exec.control.is_paused() {
                                     if ui.button("▶ Resume").clicked() { exec.control.resume(); }
-                                } else if ui.button("⏸ Pause").clicked() {
+                                } else if ui.button("‖ Pause").clicked() {
                                     exec.control.pause();
                                 }
                             }

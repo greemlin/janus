@@ -23,6 +23,7 @@ pub const SEPARATOR: Color32 = Color32::from_rgb(0x2A, 0x23, 0x45);
 
 /// Apply the Janus theme to an egui context.
 pub fn apply(ctx: &egui::Context) {
+    install_fonts(ctx);
     let mut visuals = Visuals::dark();
     visuals.dark_mode = true;
     visuals.override_text_color = Some(TEXT);
@@ -75,6 +76,22 @@ pub fn apply(ctx: &egui::Context) {
     ]
     .into();
     ctx.set_style(style);
+}
+
+/// Install the bundled DejaVu Sans font as a fallback so geometric glyphs
+/// (arrows, diamonds, circles, bars) used across the UI always render crisply,
+/// even where the platform default font lacks them.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "dejavu".to_owned(),
+        egui::FontData::from_static(include_bytes!("../../../assets/fonts/DejaVuSans.ttf")),
+    );
+    // Append as a fallback after the default fonts for each family.
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("dejavu".to_owned());
+    }
+    ctx.set_fonts(fonts);
 }
 
 /// Color used to represent a sync action kind in the preview.
