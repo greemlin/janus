@@ -1,6 +1,6 @@
 # User guide
 
-1. **Open** a folder on the left. On the right open a folder, or use **Remote**.
+1. **Open** a folder in the first panel. In the second open a folder, or use **Remote**.
 2. Choose a mode and, for Update and Mirror, a direction.
 3. **Compare** rescans both sides and shows every planned change. Nothing is
    written yet.
@@ -14,7 +14,7 @@
 | Two-way | changes in both directions | files deleted on the other side since the last two-way sync, to the Trash |
 
 **Conflicts.** If both sides changed, or one changed what the other deleted, choose
-*Left wins* or *Right wins* in the preview. Unresolved conflicts are left alone.
+which version to keep in the preview. Unresolved conflicts are left alone.
 
 **Exact** also compares contents with BLAKE3. Without it, size and modified time
 (2 seconds tolerance) decide. Update and Mirror treat any difference as a change, so

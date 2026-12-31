@@ -53,6 +53,8 @@ never be mistaken for deletions. A folder is deleted only if all its contents ar
 - **transport.rs**: QUIC through `quinn`, with keep-alive every 5 s.
 - **session.rs**: `serve_connection` (host) and `Client`.
 - **sync.rs**: `RemoteSession` (reconnects) and `execute_remote` (8 streams).
+- **limit.rs**: `Bucket` spaces chunks to a rate; all streams share it. Each side also announces its
+  download limit (`GetFile.limit`, `PutReady.limit`) so the sender slows down at the source.
 - **discovery.rs**: mDNS announce and watch.
 
 ### Handshake, on every stream
@@ -93,10 +95,30 @@ been no external security audit.
   or filter change and only visible rows are drawn.
 - **worker.rs**: jobs on a Tokio runtime, reporting through `Event`. Compare always rescans.
 - **update.rs**: check, download, verify, replace, restart. Also `janus --update`.
+- **fonts.rs**: bundled fonts cover European languages, Arabic and Hebrew; other scripts load from
+  the system when a name needs them. `display` joins Arabic and orders right-to-left text. Complex
+  scripts such as Hindi are readable but not perfectly shaped.
+- **net.rs**: local, VPN and public addresses (public from api.ipify.org), chat link.
 - **theme.rs**: palette `#DDD78D #DCBF85 #8B635C #60594D #93A29B`.
 
-Environment variables for testing: `JANUS_LEFT`, `JANUS_RIGHT`, `JANUS_NAME`, `JANUS_WIN_SIZE`,
+Environment variables for testing: `JANUS_PUBLIC_IP`, `JANUS_CHAT_BOT`, `JANUS_LEFT`, `JANUS_RIGHT`, `JANUS_NAME`, `JANUS_WIN_SIZE`,
 `JANUS_UI_SCALE`.
+
+### Long runs
+Update check every 6 hours, address check every 30 seconds, log capped at 500 lines, at most 64
+incoming connections, login messages limited to 20 seconds.
+
+## Chat relay (janus-bot)
+A chat link is `https://t.me/<bot>?start=<128-bit random room>`. The first two people who press Start
+are joined, and the bot copies messages between them. It stores room membership, not messages.
+Run it on an always-on server with `TELEGRAM_BOT_TOKEN` and `JANUS_BOT_STATE` set. The app reads the
+bot's name from `telegram-bot.txt` on the `main` branch; without that file Chat reports that the
+service cannot be reached.
+
+## Forking
+Change the repository in `update.rs` (`API`, `DOWNLOAD`) and `net.rs` (`BOT_FILE`), the name and icons in
+`assets/`, and the version in `Cargo.toml`. Publish releases with the asset names in [BUILD.md](BUILD.md).
+MIT license, no warranty.
 
 ## 5. Tests
 Core tests cover planning and safe copying. `janus-remote/tests/integration.rs` runs two real
@@ -105,5 +127,5 @@ and resuming in both directions.
 
 ## 6. Known limits
 No NAT traversal or relay; the remote side is always the right panel; symbolic links are
-skipped; case-only name clashes are not detected; no code signing; tray icons are
+skipped; case-only name clashes are not detected; no code signing; not run on a real Windows PC or Mac yet; tray icons are
 prepared but the app has no tray icon yet.

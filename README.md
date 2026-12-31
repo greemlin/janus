@@ -48,6 +48,8 @@ Janus does exactly one thing and does it well: it compares two folders — a
   or failed file is reported and the rest of the run continues. A scan error or a
   disconnected source is **never** interpreted as "delete everything".
 
+**Guides:** [Quick start with screenshots](docs/QUICKSTART.md) · [Developer manual](docs/MANUAL.md) · [Code orientation](AGENTS.md)
+
 ## Download
 
 | System | Install | Other |
@@ -59,14 +61,12 @@ Janus does exactly one thing and does it well: it compares two folders — a
 These links always point to the newest version. All versions, with SHA-256
 checksums, are on the [releases page](https://github.com/greemlin/janus/releases).
 
-**Updates:** Janus checks for a new version when it starts and shows an *Update*
+**Updates:** Janus checks for a new version at start and every 6 hours, and shows an *Update*
 button. One click downloads it, checks it and installs it.
 
 **First launch.** Builds are not code-signed, so the system warns once:
 
 - **Windows:** choose *More info → Run anyway*.
-- **macOS:** drag Janus to Applications and open it. If macOS blocks it, go to
-  *System Settings → Privacy & Security* and choose *Open Anyway*.
 - **Linux:** unpack, then run `./install.sh` (current user only, no root).
 
 ## Remote sync (computer ↔ computer)
@@ -86,6 +86,13 @@ get through routers by itself. Details: [docs/REMOTE.md](docs/REMOTE.md).
 **Security.** All traffic is encrypted (QUIC, TLS 1.3). Both computers prove their
 identity, pairing codes are single use and never sent over the network, nothing
 is shared by default, and the host checks every request.
+
+## Also included
+
+- **Your IP address and port** in the Host window, with Copy buttons.
+- **Speed limits** for upload and download ([screenshot](docs/screenshots/05-limits.png)).
+- **Telegram chat** by private link (needs the relay bot running; see the manual).
+- **File names in every common language** ([screenshot](docs/screenshots/07-languages.png)).
 
 ## Good to know
 
