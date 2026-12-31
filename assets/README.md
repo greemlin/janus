@@ -9,15 +9,14 @@ regenerating assets. The desktop build wires `dist/icon.ico` (Windows),
 packaging config.
 
 ## Color Tokens
-- Deep Midnight (background): `#0B081A`
-- Electric Coral: `#FF4B72`
-- Solar Amber: `#FF9900`
-- Cyber Violet: `#7B2CBF`
-- Radiant Aqua: `#00F5D4`
+- Deep Stone (background, derived from #60594D): `#1F1C17`
+- Sand: `#DCBF85`
+- Lime: `#DDD78D`
+- Clay: `#8B635C`
+- Sage: `#93A29B`
 
 ## Regenerating assets
 ```bash
 ./scripts/build-icons.sh
 ```
-Requires ImageMagick. The macOS `.icns` step additionally requires `iconutil`
-(only available on macOS).
+Requires `rsvg-convert` (librsvg) and Python 3 with Pillow; works on any OS.

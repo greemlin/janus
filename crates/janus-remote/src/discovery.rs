@@ -57,42 +57,30 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
-/// Browse the LAN for peers for up to `duration`, returning what was found.
-pub async fn browse(duration: std::time::Duration) -> anyhow::Result<Vec<DiscoveredPeer>> {
+/// Continuously list nearby hosts into `peers` until the returned daemon is
+/// shut down. Runs on its own thread.
+pub fn watch(peers: std::sync::Arc<parking_lot::Mutex<HashMap<String, DiscoveredPeer>>>, on_change: impl Fn() + Send + 'static) -> anyhow::Result<ServiceDaemon> {
     let daemon = ServiceDaemon::new()?;
-    let receiver = daemon.browse(SERVICE_TYPE)?;
-    let mut peers: Vec<DiscoveredPeer> = Vec::new();
-    let deadline = tokio::time::Instant::now() + duration;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match tokio::time::timeout(remaining, tokio::task::spawn_blocking({
-            let receiver = receiver.clone();
-            move || receiver.recv()
-        })).await {
-            Ok(Ok(Ok(event))) => {
-                if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
-                    let device_id = info.get_property_val_str("id").and_then(DeviceId::from_hex);
-                    let name = info
-                        .get_property_val_str("name")
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| info.get_fullname().to_string());
-                    peers.push(DiscoveredPeer {
-                        device_id,
-                        name,
+    let rx = daemon.browse(SERVICE_TYPE)?;
+    std::thread::spawn(move || {
+        while let Ok(ev) = rx.recv() {
+            match ev {
+                mdns_sd::ServiceEvent::ServiceResolved(info) => {
+                    let peer = DiscoveredPeer {
+                        device_id: info.get_property_val_str("id").and_then(DeviceId::from_hex),
+                        name: info.get_property_val_str("name").unwrap_or("Janus device").to_string(),
                         addresses: info.get_addresses().iter().cloned().collect(),
                         port: info.get_port(),
-                    });
+                    };
+                    peers.lock().insert(info.get_fullname().to_string(), peer);
                 }
+                mdns_sd::ServiceEvent::ServiceRemoved(_, name) => { peers.lock().remove(&name); }
+                _ => continue,
             }
-            _ => break,
+            on_change();
         }
-    }
-    let _ = daemon.shutdown();
-    Ok(peers)
+    });
+    Ok(daemon)
 }
 
 #[cfg(test)]

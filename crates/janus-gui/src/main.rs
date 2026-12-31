@@ -7,6 +7,7 @@
 
 mod app;
 mod theme;
+mod update;
 mod util;
 mod worker;
 
@@ -43,6 +44,25 @@ fn main() -> eframe::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_target(false)
         .init();
+
+    match std::env::args().nth(1).as_deref() {
+        Some("--version") => {
+            println!("Janus {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--update") => {
+            match update::check().and_then(|v| v.map(|v| update::install(&v).map(|_| v)).transpose()) {
+                Ok(Some(v)) => println!("Updated to {v}"),
+                Ok(None) => println!("Already up to date"),
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

@@ -104,6 +104,11 @@ impl Identity {
             secret: self.signing.to_bytes(),
         };
         std::fs::write(path, serde_json::to_vec(&stored)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 }

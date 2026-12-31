@@ -87,6 +87,9 @@ impl Shares {
             return Err(PermError::ReadOnly(share.to_string()));
         }
         let joined = safe_join(&s.root, rel)?;
+        if joined == s.root {
+            return Err(PermError::Escape); // never operate on the share root itself
+        }
 
         // Symlink/junction defense: if the target (or its nearest existing
         // ancestor) canonicalizes outside the share root, reject it.

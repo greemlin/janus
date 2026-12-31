@@ -1,22 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
     <linearGradient id="mark-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FF4B72" />
-      <stop offset="35%" stop-color="#FF9900" />
-      <stop offset="70%" stop-color="#7B2CBF" />
-      <stop offset="100%" stop-color="#00F5D4" />
+      <stop offset="0%" stop-color="#DCBF85" />
+      <stop offset="35%" stop-color="#DDD78D" />
+      <stop offset="70%" stop-color="#8B635C" />
+      <stop offset="100%" stop-color="#93A29B" />
     </linearGradient>
   </defs>
 
   <g fill="none" stroke="url(#mark-grad)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
     <path d="M224 116 C148 116 100 168 100 232 L100 254 L76 280 L102 300 L102 344 C102 378 134 402 180 402 C228 402 264 364 280 310" />
     <path d="M288 116 C364 116 412 168 412 232 L412 254 L436 280 L410 300 L410 344 C410 378 378 402 332 402 C284 402 248 364 232 310" />
-    <path d="M214 142 C280 142 324 192 324 264 C324 330 280 378 224 378" stroke="#FF9900" stroke-width="12" />
-    <path d="M298 142 C232 142 188 192 188 264 C188 330 232 378 288 378" stroke="#7B2CBF" stroke-width="12" />
+    <path d="M214 142 C280 142 324 192 324 264 C324 330 280 378 224 378" stroke="#DDD78D" stroke-width="12" />
+    <path d="M298 142 C232 142 188 192 188 264 C188 330 232 378 288 378" stroke="#8B635C" stroke-width="12" />
   </g>
 
-  <polygon points="148,232 182,248 148,264" fill="#FF4B72" />
-  <polygon points="364,232 330,248 364,264" fill="#00F5D4" />
-  <polygon points="224,302 244,266 264,302" fill="#7B2CBF" />
-  <polygon points="248,210 268,246 288,210" fill="#FF9900" />
+  <polygon points="148,232 182,248 148,264" fill="#DCBF85" />
+  <polygon points="364,232 330,248 364,264" fill="#93A29B" />
+  <polygon points="224,302 244,266 264,302" fill="#8B635C" />
+  <polygon points="248,210 268,246 288,210" fill="#DDD78D" />
 </svg>

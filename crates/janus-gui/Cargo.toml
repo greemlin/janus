@@ -25,7 +25,13 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+quinn = { version = "0.11", default-features = false }
+ureq = "2"
+sha2 = "0.10"
+semver = "1"
+self-replace = "1"
+mdns-sd = "0.11"
 
-[target.'cfg(windows)'.build-dependencies]
+[build-dependencies]
 # Embeds the Windows application icon into the .exe
 winres = "0.1"

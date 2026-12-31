@@ -2,8 +2,8 @@
 
 use crate::theme;
 use crate::util::{human_bytes, human_duration, human_throughput};
-use crate::worker::{self, RemoteCommand, RemoteHandle, Side, WorkerEvent};
-use crossbeam_channel::{Receiver, Sender};
+use crate::worker::{self, Event, Side, Source, Tx};
+use crossbeam_channel::Receiver;
 use egui::{Align, Color32, Layout, RichText, Rounding, Stroke};
 use egui_extras::{Column, TableBuilder};
 use std::path::PathBuf;
@@ -15,49 +15,68 @@ use janus_remote::pairing::{default_trust_path, PairingManager, TrustStore};
 use janus_remote::permissions::Access;
 use janus_remote::protocol::ShareInfo;
 use janus_remote::session::HostContext;
+use janus_remote::sync::RemoteSession;
+use std::collections::HashMap;
 
-/// What a panel is currently showing.
-#[derive(Clone)]
-enum PanelSource {
-    Empty,
-    Local(PathBuf),
-    Remote { share: String },
+/// One row of a file list, prepared once per scan or filter change.
+struct Row {
+    rel: String,
+    size: u64,
+    is_dir: bool,
 }
 
 struct PanelState {
-    source: PanelSource,
-    snapshot: TreeSnapshot,
+    source: Option<Source>,
+    snapshot: Arc<TreeSnapshot>,
+    rows: Vec<Row>,
+    totals: (usize, u64),
     scanning: bool,
-    complete: bool,
-    errors: Vec<String>,
+    note: String,
     filter: String,
 }
 
 impl PanelState {
     fn new() -> Self {
-        Self {
-            source: PanelSource::Empty,
-            snapshot: TreeSnapshot::new(PathBuf::new()),
-            scanning: false,
-            complete: true,
-            errors: Vec::new(),
-            filter: String::new(),
-        }
+        Self { source: None, snapshot: Arc::new(TreeSnapshot::new(PathBuf::new())), rows: Vec::new(), totals: (0, 0), scanning: false, note: String::new(), filter: String::new() }
     }
 
     fn title(&self) -> String {
         match &self.source {
-            PanelSource::Empty => "No folder selected".into(),
-            PanelSource::Local(p) => p.display().to_string(),
-            PanelSource::Remote { share } => format!("Remote: {share}"),
+            None => "No folder selected".into(),
+            Some(Source::Local(p)) => p.display().to_string(),
+            Some(Source::Remote { session, share, writable }) => format!("{} › {share} ({})", session.server_name, if *writable { "read/write" } else { "read-only" }),
         }
     }
 
-    fn local_root(&self) -> Option<PathBuf> {
-        match &self.source {
-            PanelSource::Local(p) => Some(p.clone()),
-            _ => None,
-        }
+    fn set(&mut self, snap: Arc<TreeSnapshot>) {
+        self.totals = (snap.file_count(), snap.total_bytes());
+        self.snapshot = snap;
+        self.refilter();
+    }
+
+    fn refilter(&mut self) {
+        let f = self.filter.to_lowercase();
+        self.rows = self.snapshot.entries.values()
+            .filter(|e| f.is_empty() || e.rel.to_lowercase().contains(&f))
+            .map(|e| Row { rel: e.rel.clone(), size: e.size, is_dir: e.is_dir }).collect();
+    }
+}
+
+/// A plan plus lookups the UI needs every frame.
+struct PlanView {
+    plan: SyncPlan,
+    /// Indexes of actions that do something (no identical files).
+    visible: Vec<usize>,
+    kinds: HashMap<String, ActionKind>,
+    runnable: usize,
+}
+
+impl PlanView {
+    fn new(plan: SyncPlan) -> Self {
+        let visible = (0..plan.actions.len()).filter(|i| plan.actions[*i].kind != ActionKind::Skip).collect();
+        let kinds = plan.actions.iter().filter(|a| a.kind != ActionKind::Skip).map(|a| (a.rel.clone(), a.kind)).collect();
+        let runnable = plan.executable().count();
+        Self { plan, visible, kinds, runnable }
     }
 }
 
@@ -68,30 +87,15 @@ struct ExecState {
 }
 
 /// Remote connection UI state.
+#[derive(Default)]
 struct RemoteState {
+    open: bool,
     addr: String,
     code: String,
-    handle: Option<RemoteHandle>,
-    connected_name: Option<String>,
-    connected_device: Option<String>,
+    connecting: bool,
+    session: Option<Arc<RemoteSession>>,
     shares: Vec<ShareInfo>,
-    selected_share: Option<String>,
     status: String,
-}
-
-impl Default for RemoteState {
-    fn default() -> Self {
-        Self {
-            addr: "127.0.0.1:9777".into(),
-            code: String::new(),
-            handle: None,
-            connected_name: None,
-            connected_device: None,
-            shares: Vec::new(),
-            selected_share: None,
-            status: String::new(),
-        }
-    }
 }
 
 /// Host (server) UI state. The `HostContext` is shared with the serving task
@@ -101,7 +105,8 @@ struct HostState {
     ctx: Option<Arc<HostContext>>,
     running: bool,
     bind_addr: String,
-    listen_addr: Option<String>,
+    endpoint: Option<quinn::Endpoint>,
+    advertiser: Option<janus_remote::discovery::Advertiser>,
     status: String,
     active_code: Option<String>,
     new_share_name: String,
@@ -115,7 +120,8 @@ impl Default for HostState {
             ctx: None,
             running: false,
             bind_addr: "0.0.0.0:9777".into(),
-            listen_addr: None,
+            endpoint: None,
+            advertiser: None,
             status: String::new(),
             active_code: None,
             new_share_name: String::new(),
@@ -129,8 +135,16 @@ pub struct JanusApp {
     rt: tokio::runtime::Runtime,
     identity: Identity,
     device_name: String,
-    tx: Sender<WorkerEvent>,
-    rx: Receiver<WorkerEvent>,
+    tx: Tx,
+    rx: Receiver<Event>,
+    peers: Arc<parking_lot::Mutex<HashMap<String, janus_remote::discovery::DiscoveredPeer>>>,
+    _browser: Option<mdns_sd::ServiceDaemon>,
+    exe: PathBuf,
+    update: Option<String>,
+    updating: bool,
+    updated: bool,
+    comparing: bool,
+    show_log: bool,
 
     left: PanelState,
     right: PanelState,
@@ -140,7 +154,7 @@ pub struct JanusApp {
     exact_content: bool,
     mtime_tolerance: i64,
 
-    plan: Option<SyncPlan>,
+    plan: Option<PlanView>,
     exec: Option<ExecState>,
     last_summary: Option<String>,
     logs: Vec<String>,
@@ -165,9 +179,14 @@ impl JanusApp {
         }
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let (tx, rx) = crossbeam_channel::unbounded();
+        let tx = Tx(tx, cc.egui_ctx.clone());
+        let peers = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let wake = cc.egui_ctx.clone();
+        let browser = janus_remote::discovery::watch(peers.clone(), move || wake.request_repaint()).ok();
+        let utx = tx.clone();
+        std::thread::spawn(move || utx.send(Event::Update(crate::update::check())));
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
+                        .enable_all()
             .build()
             .expect("tokio runtime");
         let identity = Identity::load_or_create(&janus_remote::identity::default_identity_path())
@@ -179,13 +198,13 @@ impl JanusApp {
         let mut right = PanelState::new();
         if let Ok(p) = std::env::var("JANUS_LEFT") {
             let path = PathBuf::from(&p);
-            left.source = PanelSource::Local(path.clone());
-            worker::start_scan(tx.clone(), Side::Left, path, false);
+            left.source = Some(Source::Local(path.clone()));
+            worker::start_scan(&rt, tx.clone(), Side::Left, Source::Local(path));
         }
         if let Ok(p) = std::env::var("JANUS_RIGHT") {
             let path = PathBuf::from(&p);
-            right.source = PanelSource::Local(path.clone());
-            worker::start_scan(tx.clone(), Side::Right, path, false);
+            right.source = Some(Source::Local(path.clone()));
+            worker::start_scan(&rt, tx.clone(), Side::Right, Source::Local(path));
         }
 
         Self {
@@ -194,6 +213,14 @@ impl JanusApp {
             device_name,
             tx,
             rx,
+            peers,
+            _browser: browser,
+            exe: std::env::current_exe().unwrap_or_default(),
+            update: None,
+            updating: false,
+            updated: false,
+            comparing: false,
+            show_log: false,
             left,
             right,
             mode: SyncMode::OneWayUpdate,
@@ -226,86 +253,83 @@ impl JanusApp {
         }
     }
 
+    fn panel(&mut self, side: Side) -> &mut PanelState {
+        match side { Side::Left => &mut self.left, Side::Right => &mut self.right }
+    }
+
+    fn busy(&self) -> bool {
+        self.comparing || self.exec.as_ref().is_some_and(|e| e.running)
+    }
+
+    fn set_source(&mut self, side: Side, src: Source) {
+        let p = self.panel(side);
+        p.source = Some(src);
+        p.set(Arc::new(TreeSnapshot::new(PathBuf::new())));
+        self.rescan(side);
+    }
+
     fn pick_folder(&mut self, side: Side) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            match side {
-                Side::Left => self.left.source = PanelSource::Local(dir.clone()),
-                Side::Right => self.right.source = PanelSource::Local(dir.clone()),
-            }
-            worker::start_scan(self.tx.clone(), side, dir, false);
-            self.plan = None;
+            self.set_source(side, Source::Local(dir));
         }
     }
 
     fn rescan(&mut self, side: Side) {
-        let root = match side {
-            Side::Left => self.left.local_root(),
-            Side::Right => self.right.local_root(),
-        };
-        if let Some(root) = root {
-            worker::start_scan(self.tx.clone(), side, root, self.exact_content);
-            self.plan = None;
+        self.plan = None;
+        let p = self.panel(side);
+        if let Some(src) = p.source.clone() {
+            p.scanning = true;
+            worker::start_scan(&self.rt, self.tx.clone(), side, src);
         }
     }
 
     fn compare(&mut self) {
-        if self.left.snapshot.entries.is_empty() && self.left.local_root().is_none() {
-            self.log("Select a left folder first");
+        let (Some(l), Some(r)) = (self.left.source.clone(), self.right.source.clone()) else {
+            self.last_summary = Some("Choose a folder on both sides first".into());
             return;
-        }
-        worker::start_plan(
-            self.tx.clone(),
-            self.left.snapshot.clone(),
-            self.right.snapshot.clone(),
-            self.mode,
-            self.direction,
-            self.opts(),
-        );
+        };
+        self.plan = None;
+        self.comparing = true;
+        self.left.scanning = true;
+        self.right.scanning = true;
+        worker::start_compare(&self.rt, self.tx.clone(), l, r, self.mode, self.direction, self.opts());
     }
 
     fn run_sync(&mut self) {
-        let Some(plan) = self.plan.clone() else { return };
-        if plan.has_conflicts() {
-            self.log("Resolve conflicts before syncing (two-way)");
-        }
-        let (Some(l), Some(r)) = (self.left.local_root(), self.right.local_root()) else {
-            self.log("Both panels must be local folders for a local sync");
-            return;
-        };
-        worker::start_execute(self.tx.clone(), plan, l, r);
+        if self.busy() { return }
+        let (Some(l), Some(r)) = (self.left.source.clone(), self.right.source.clone()) else { return };
+        let Some(v) = self.plan.take() else { return };
+        self.show_preview = false;
+        let progress = Progress::new(v.runnable as u64, v.plan.bytes_to_copy());
+        let control = RunControl::new();
+        self.exec = Some(ExecState { progress: progress.clone(), control: control.clone(), running: true });
         self.tray_state = "syncing";
+        worker::start_execute(&self.rt, self.tx.clone(), v.plan, l, r, self.right.snapshot.clone(), self.opts(), control, progress);
     }
 
-    fn connect_remote(&mut self) {
-        let addr = self.remote.addr.clone();
-        let code = if self.remote.code.trim().is_empty() {
-            None
-        } else {
-            Some(self.remote.code.clone())
-        };
-        let handle = worker::connect_remote(
-            &self.rt,
-            self.tx.clone(),
-            addr,
-            code,
-            self.identity.clone(),
-            self.device_name.clone(),
-        );
-        self.remote.handle = Some(handle);
-        self.remote.status = "Connecting…".into();
+    fn connect_remote(&mut self, addr: String) {
+        let code = Some(self.remote.code.trim().to_string()).filter(|c| !c.is_empty());
+        self.remote.connecting = true;
+        self.remote.status = format!("Connecting to {addr}...");
+        worker::connect(&self.rt, self.tx.clone(), addr, code, self.identity.clone(), self.device_name.clone());
     }
 
-    /// Cleanly tear down the active remote connection.
     fn disconnect_remote(&mut self) {
-        if let Some(h) = &self.remote.handle {
-            let _ = h.cmd_tx.send(RemoteCommand::Disconnect);
-        }
-        self.remote.handle = None;
-        self.remote.connected_name = None;
-        self.remote.connected_device = None;
+        if let Some(s) = self.remote.session.take() { s.close(); }
         self.remote.shares.clear();
-        self.remote.selected_share = None;
         self.remote.status = "Disconnected".into();
+        if matches!(self.right.source, Some(Source::Remote { .. })) {
+            self.right = PanelState::new();
+            self.plan = None;
+        }
+    }
+
+    fn stop_host(&mut self) {
+        if let Some(e) = self.host.endpoint.take() { e.close(0u32.into(), b"host stopped"); }
+        self.host.advertiser = None;
+        self.host.running = false;
+        self.host.active_code = None;
+        self.host.status = "Stopped".into();
     }
 
     /// Build the shared host context (identity, shares, trust store, pairing),
@@ -323,6 +347,10 @@ impl JanusApp {
         ctx.trust = parking_lot::Mutex::new(TrustStore::load(&trust_path));
         ctx.trust_path = Some(trust_path);
         ctx.pairing = Arc::new(PairingManager::new(Default::default()));
+        // Folders you shared before stay shared the next time you host.
+        if let Some(s) = std::fs::read(shares_path()).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
+            ctx.shares = parking_lot::Mutex::new(s);
+        }
         let ctx = Arc::new(ctx);
         self.host.ctx = Some(ctx.clone());
         worker::start_host(&self.rt, self.tx.clone(), self.host.bind_addr.clone(), ctx);
@@ -342,6 +370,7 @@ impl JanusApp {
             };
             let access = if self.host.new_share_rw { Access::ReadWrite } else { Access::ReadOnly };
             ctx.shares.lock().add(&name, dir.clone(), access);
+            save_shares(&ctx);
             self.log(format!("Sharing '{name}' → {} ({})", dir.display(),
                 if self.host.new_share_rw { "read/write" } else { "read-only" }));
             self.host.new_share_name.clear();
@@ -358,117 +387,101 @@ impl JanusApp {
     }
 
     fn handle_events(&mut self, ctx: &egui::Context) {
-        for ev in worker::drain(&self.rx) {
+        while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                WorkerEvent::ScanStarted(side) => match side {
-                    Side::Left => self.left.scanning = true,
-                    Side::Right => self.right.scanning = true,
-                },
-                WorkerEvent::ScanDone { side, snapshot, errors, complete } => {
-                    let p = match side {
-                        Side::Left => &mut self.left,
-                        Side::Right => &mut self.right,
-                    };
+                Event::Scanned { side, snapshot, complete, note } => {
+                    let p = self.panel(side);
                     p.scanning = false;
-                    p.snapshot = snapshot;
-                    p.errors = errors;
-                    p.complete = complete;
-                    let n = p.snapshot.file_count();
-                    let b = p.snapshot.total_bytes();
-                    self.log(format!("Scanned {:?}: {} files, {}", side, n, human_bytes(b)));
+                    p.note = if complete { String::new() } else { note.clone() };
+                    p.set(snapshot);
+                    if !complete { self.log(format!("{side:?}: {note}")); }
                 }
-                WorkerEvent::PlanReady(plan) => {
-                    self.log(format!(
-                        "Plan: {} new, {} overwrite, {} delete, {} conflicts",
-                        plan.count(ActionKind::CopyNew),
-                        plan.count(ActionKind::Overwrite),
-                        plan.count(ActionKind::Delete) + plan.count(ActionKind::DeleteDir),
-                        plan.count(ActionKind::Conflict),
-                    ));
-                    self.plan = Some(plan);
-                    self.show_preview = true;
+                Event::ScanFailed(side, e) => {
+                    let p = self.panel(side);
+                    p.scanning = false;
+                    p.note = e.clone();
+                    self.log(format!("{side:?}: {e}"));
                 }
-                WorkerEvent::ExecStarted { progress, control } => {
-                    self.exec = Some(ExecState { progress, control, running: true });
+                Event::Planned(plan) => {
+                    self.comparing = false;
+                    let v = PlanView::new(plan);
+                    self.exec = None;
+                    self.last_summary = Some(if v.visible.is_empty() { "Both sides already match".into() } else { format!("{} changes found", v.visible.len()) });
+                    self.show_preview = !v.visible.is_empty();
+                    self.tray_state = if v.visible.is_empty() { "synced" } else { "idle" };
+                    self.plan = Some(v);
                 }
-                WorkerEvent::ExecDone { copied, deleted, bytes, errors, cancelled } => {
-                    if let Some(e) = &mut self.exec {
-                        e.running = false;
-                    }
-                    self.tray_state = if !errors.is_empty() { "warning" } else { "synced" };
-                    let summary = if cancelled {
-                        format!("Cancelled after {copied} files ({})", human_bytes(bytes))
-                    } else {
-                        format!("Done: {copied} copied, {deleted} deleted, {} ({} errors)", human_bytes(bytes), errors.len())
-                    };
-                    self.log(summary.clone());
-                    for e in &errors {
-                        self.log(format!("  error: {e}"));
-                    }
-                    self.last_summary = Some(summary);
-                    // refresh both sides
-                    self.rescan(Side::Left);
-                    self.rescan(Side::Right);
-                    self.plan = None;
-                }
-                WorkerEvent::Log(s) => self.log(s),
-                WorkerEvent::RemoteConnected { name, trusted, device_hex } => {
-                    self.remote.connected_name = Some(name.clone());
-                    self.remote.connected_device = Some(device_hex);
-                    self.remote.status = format!("Connected to {name} ({})", if trusted { "trusted" } else { "paired" });
-                    // immediately list shares
-                    if let Some(h) = &self.remote.handle {
-                        let _ = h.cmd_tx.send(RemoteCommand::ListShares);
-                    }
-                }
-                WorkerEvent::RemoteShares(shares) => {
-                    self.remote.shares = shares;
-                    self.remote.status = format!("{} share(s) available", self.remote.shares.len());
-                }
-                WorkerEvent::RemoteScanDone { snapshot, complete } => {
-                    self.right.source = PanelSource::Remote {
-                        share: self.remote.selected_share.clone().unwrap_or_default(),
-                    };
-                    self.right.snapshot = snapshot;
-                    self.right.complete = complete;
-                    self.log(format!("Remote scan: {} files", self.right.snapshot.file_count()));
-                }
-                WorkerEvent::RemoteError(e) => {
-                    self.remote.status = format!("Error: {e}");
+                Event::PlanFailed(e) => {
+                    self.comparing = false;
+                    self.exec = None;
                     self.tray_state = "warning";
-                    self.log(format!("Remote error: {e}"));
+                    self.log(e.clone());
+                    self.last_summary = Some(e);
+                    self.show_log = true;
                 }
-                WorkerEvent::RemoteSyncDone { copied, bytes, errors } => {
-                    self.tray_state = if errors.is_empty() { "synced" } else { "warning" };
-                    let s = format!("Remote sync: {copied} files, {} ({} errors)", human_bytes(bytes), errors.len());
+                Event::Finished { report } => {
+                    self.exec = None;
+                    self.left.scanning = true;
+                    self.right.scanning = true;
+                    let n = report.errors.len();
+                    let what = format!("{} copied, {} deleted, {}", report.copied, report.deleted, human_bytes(report.bytes));
+                    let s = if report.cancelled { format!("Cancelled: {what}") } else if n > 0 { format!("Finished with {n} problem(s): {what}") } else { format!("Done: {what}") };
+                    self.tray_state = if n > 0 || report.cancelled { "warning" } else { "synced" };
                     self.log(s.clone());
+                    for e in report.errors.iter().take(400) { self.log(format!("  {} {}", e.rel, e.message)); }
+                    self.show_log |= n > 0;
                     self.last_summary = Some(s);
-                    self.rescan(Side::Left);
                 }
-                WorkerEvent::HostStarted { addr } => {
+                Event::Connected(s, shares) => {
+                    self.remote.connecting = false;
+                    self.remote.code.clear();
+                    self.remote.status = format!("Connected to {} · {} shared folder(s)", s.server_name, shares.len());
+                    self.remote.session = Some(s);
+                    self.remote.shares = shares;
+                }
+                Event::ConnectFailed(e) => {
+                    self.remote.connecting = false;
+                    self.remote.status = format!("Could not connect: {e}");
+                }
+                Event::Hosting(ep, addr) => {
+                    let port = ep.local_addr().map(|a| a.port()).unwrap_or(9777);
+                    self.host.advertiser = janus_remote::discovery::Advertiser::advertise(&self.device_name, &self.identity.device_id(), port).ok();
+                    self.host.endpoint = Some(ep);
                     self.host.running = true;
-                    self.host.listen_addr = Some(addr.clone());
-                    self.host.status = format!("Hosting on {addr}");
-                    self.log(format!("Host listening on {addr}"));
+                    self.host.status = format!("Visible on this network as \u{201c}{}\u{201d} · {addr} (UDP)", self.device_name);
                 }
-                WorkerEvent::HostError(e) => {
+                Event::HostFailed(e) => {
                     self.host.running = false;
-                    self.host.status = format!("Host error: {e}");
-                    self.log(format!("Host error: {e}"));
+                    self.host.status = format!("Could not start: {e}");
+                }
+                Event::Update(Ok(v)) => self.update = v,
+                Event::Update(Err(e)) => self.log(e),
+                Event::Updated(r) => {
+                    self.updating = false;
+                    match r { Ok(()) => self.updated = true, Err(e) => { self.log(e); self.show_log = true; } }
                 }
             }
         }
-        // keep animating while work is in progress
-        if self.left.scanning || self.right.scanning || self.exec.as_ref().map(|e| e.running).unwrap_or(false) {
+        if self.left.scanning || self.right.scanning || self.remote.connecting || self.updating || self.exec.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
     }
 }
 
+fn shares_path() -> PathBuf {
+    janus_remote::config_dir().join("shares.json")
+}
+
+fn save_shares(ctx: &HostContext) {
+    if let Ok(d) = serde_json::to_vec_pretty(&*ctx.shares.lock()) {
+        let _ = std::fs::write(shares_path(), d);
+    }
+}
+
 fn hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "This device".into())
+    std::env::var("JANUS_NAME").or_else(|_| std::env::var("COMPUTERNAME")).ok()
+        .or_else(|| std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches(".local").to_string()))
+        .filter(|s| !s.is_empty()).unwrap_or_else(|| "Janus device".into())
 }
 
 impl eframe::App for JanusApp {
@@ -483,6 +496,15 @@ impl eframe::App for JanusApp {
         if self.host.show_window {
             self.host_window(ctx);
         }
+        if self.show_log {
+            let mut open = true;
+            egui::Window::new("  Activity and problems").open(&mut open).default_width(560.0).default_height(260.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, 18.0, self.logs.len(), |ui, range| {
+                    for l in &self.logs[range] { ui.label(RichText::new(l).small()); }
+                });
+            });
+            self.show_log = open;
+        }
         self.central(ctx);
     }
 }
@@ -495,7 +517,7 @@ impl JanusApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     // Brand mark
-                    ui.label(RichText::new("◆").size(22.0).color(theme::CORAL));
+                    ui.add(egui::Image::from_bytes("bytes://janus-logo.png", include_bytes!("../../../dist/png/janus-64.png")).fit_to_exact_size(egui::vec2(28.0, 28.0)));
                     ui.add_space(2.0);
                     ui.label(RichText::new("JANUS").size(20.0).strong().color(theme::TEXT));
                     ui.label(RichText::new("file sync").size(12.0).color(theme::TEXT_DIM));
@@ -516,23 +538,23 @@ impl JanusApp {
                         };
                         if ui.add(egui::Button::new(RichText::new(arrow).size(16.0)).fill(theme::PANEL_ALT)).clicked() {
                             self.direction = self.direction.flipped();
+                            self.plan = None;
                         }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Primary actions
-                        let can_run = self.plan.as_ref().map(|p| !p.executable().collect::<Vec<_>>().is_empty()).unwrap_or(false)
-                            && !self.exec.as_ref().map(|e| e.running).unwrap_or(false);
-                        if accent_button(ui, "Synchronize", theme::CORAL, can_run).clicked() {
+                        let can_run = self.plan.as_ref().is_some_and(|p| p.runnable > 0) && !self.busy();
+                        if accent_button(ui, "Synchronize", theme::CLAY, can_run).clicked() {
                             self.run_sync();
                         }
-                        if accent_button(ui, "Compare", theme::VIOLET, true).clicked() {
+                        if accent_button(ui, "Compare", theme::SAND, !self.busy()).clicked() {
                             self.compare();
                         }
-                        ui.checkbox(&mut self.exact_content, RichText::new("Exact (BLAKE3)").small());
+                        if ui.checkbox(&mut self.exact_content, RichText::new("Exact").small()).on_hover_text("Also compare file contents (BLAKE3). Slower, but certain.").changed() { self.plan = None; }
                         ui.add_space(8.0);
                         let host_label = if self.host.running { "⇄ Hosting" } else { "⇄ Host" };
-                        let host_col = if self.host.running { theme::AQUA } else { theme::PANEL_ALT };
+                        let host_col = if self.host.running { theme::CLAY } else { theme::PANEL_ALT };
                         if ui.add(egui::Button::new(RichText::new(host_label).color(theme::TEXT))
                             .fill(host_col).rounding(Rounding::same(8.0))).clicked()
                         {
@@ -545,11 +567,12 @@ impl JanusApp {
 
     fn mode_button(&mut self, ui: &mut egui::Ui, mode: SyncMode, label: &str) {
         let selected = self.mode == mode;
-        let fill = if selected { theme::VIOLET } else { theme::PANEL_ALT };
-        let text = if selected { Color32::WHITE } else { theme::TEXT_DIM };
+        let fill = if selected { theme::LIME } else { theme::PANEL_ALT };
+        let text = if selected { theme::BG } else { theme::TEXT_DIM };
         if ui.add(egui::Button::new(RichText::new(label).color(text)).fill(fill).rounding(Rounding::same(7.0))).clicked() {
             self.mode = mode;
             self.plan = None;
+            self.show_preview = false;
         }
     }
 
@@ -577,32 +600,32 @@ impl JanusApp {
                 ui.set_min_height(ui.available_height());
                 // Header
                 ui.horizontal(|ui| {
-                    let (scanning, count, bytes, complete) = {
+                    let (scanning, (count, bytes), note) = {
                         let p = if is_left { &self.left } else { &self.right };
-                        (p.scanning, p.snapshot.file_count(), p.snapshot.total_bytes(), p.complete)
+                        (p.scanning, p.totals, p.note.clone())
                     };
-                    ui.label(RichText::new(if is_left { "LEFT" } else { "RIGHT" }).small().color(theme::AQUA).strong());
+                    ui.label(RichText::new(if is_left { "LEFT" } else { "RIGHT" }).small().color(theme::LIME).strong());
                     ui.add_space(6.0);
-                    if ui.button("⊞ Open").clicked() {
+                    if ui.add_enabled(!self.busy(), egui::Button::new("⊞ Open")).clicked() {
                         self.pick_folder(side);
                     }
-                    if ui.button("⟳").on_hover_text("Rescan").clicked() {
+                    if ui.add_enabled(!self.busy(), egui::Button::new("⟳")).on_hover_text("Rescan").clicked() {
                         self.rescan(side);
                     }
                     if !is_left {
                         if ui.button("◎ Remote").on_hover_text("Connect to a remote device").clicked() {
-                            self.show_preview = false;
+                            self.remote.open = !self.remote.open;
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if scanning {
-                            ui.add(egui::Spinner::new().color(theme::AQUA));
+                            ui.add(egui::Spinner::new().color(theme::LIME));
                             ui.label(RichText::new("scanning…").small().color(theme::TEXT_DIM));
                         } else {
                             ui.label(RichText::new(format!("{count} files · {}", human_bytes(bytes))).small().color(theme::TEXT_DIM));
                         }
-                        if !complete {
-                            ui.label(RichText::new("⚠ incomplete").small().color(theme::AMBER));
+                        if !note.is_empty() {
+                            ui.label(RichText::new("⚠ incomplete").small().color(theme::SAND)).on_hover_text(note);
                         }
                     });
                 });
@@ -617,13 +640,13 @@ impl JanusApp {
                     let p = if is_left { &mut self.left } else { &mut self.right };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("⚲").small());
-                        ui.add(egui::TextEdit::singleline(&mut p.filter).hint_text("filter…").desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut p.filter).hint_text(RichText::new("filter…").color(theme::STONE.gamma_multiply(1.5))).desired_width(f32::INFINITY)).changed().then(|| p.refilter());
                     });
                 }
                 ui.add_space(4.0);
 
                 // Remote connection controls for the right panel
-                if !is_left && self.right.local_root().is_none() {
+                if !is_left && (self.remote.open || self.right.source.is_none()) {
                     self.remote_controls(ui);
                     ui.separator();
                 }
@@ -635,37 +658,17 @@ impl JanusApp {
 
     fn render_file_table(&mut self, ui: &mut egui::Ui, side: Side) {
         let is_left = side == Side::Left;
-        // Gather filtered rows (rel, size, is_dir).
-        let rows: Vec<(String, u64, bool)> = {
-            let p = if is_left { &self.left } else { &self.right };
-            let f = p.filter.to_lowercase();
-            p.snapshot
-                .entries
-                .values()
-                .filter(|e| f.is_empty() || e.rel.to_lowercase().contains(&f))
-                .map(|e| (e.rel.clone(), e.size, e.is_dir))
-                .collect()
-        };
-        // Map rel -> action kind for coloring.
-        let action_map = self.plan.as_ref().map(|plan| {
-            use std::collections::HashMap;
-            let mut m: HashMap<&str, ActionKind> = HashMap::new();
-            for a in &plan.actions {
-                m.insert(a.rel.as_str(), a.kind);
-            }
-            m
-        });
+        let rows = if is_left { &self.left.rows } else { &self.right.rows };
+        let kinds = self.plan.as_ref().map(|p| &p.kinds);
 
         let text_height = 22.0;
-        egui::ScrollArea::vertical()
-            .id_salt(if is_left { "left_tbl" } else { "right_tbl" })
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        ui.push_id(if is_left { "left_tbl" } else { "right_tbl" }, |ui| {
                 TableBuilder::new(ui)
+                    .auto_shrink([false, false])
                     .striped(true)
                     .cell_layout(Layout::left_to_right(Align::Center))
-                    .column(Column::remainder().at_least(120.0))
-                    .column(Column::auto().at_least(80.0))
+                    .column(Column::remainder().at_least(120.0).clip(true))
+                    .column(Column::exact(84.0))
                     .header(20.0, |mut header| {
                         header.col(|ui| { ui.label(RichText::new("Name").small().color(theme::TEXT_DIM)); });
                         header.col(|ui| { ui.label(RichText::new("Size").small().color(theme::TEXT_DIM)); });
@@ -673,8 +676,8 @@ impl JanusApp {
                     .body(|body| {
                         body.rows(text_height, rows.len(), |mut row| {
                             let i = row.index();
-                            let (rel, size, is_dir) = &rows[i];
-                            let kind = action_map.as_ref().and_then(|m| m.get(rel.as_str()).copied());
+                            let Row { rel, size, is_dir } = &rows[i];
+                            let kind = kinds.and_then(|m| m.get(rel).copied());
                             row.col(|ui| {
                                 let icon = if *is_dir { "▸" } else { "▫" };
                                 let color = kind.map(theme::action_color).unwrap_or(theme::TEXT);
@@ -693,109 +696,115 @@ impl JanusApp {
     }
 
     fn remote_controls(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::default()
-            .fill(theme::PANEL_ALT)
-            .rounding(Rounding::same(8.0))
-            .inner_margin(egui::Margin::same(8.0))
-            .show(ui, |ui| {
-                ui.label(RichText::new("REMOTE DEVICE").small().strong().color(theme::AQUA));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Address").small());
-                    ui.add(egui::TextEdit::singleline(&mut self.remote.addr).desired_width(160.0).hint_text("host:port"));
-                    ui.label(RichText::new("Code").small());
-                    ui.add(egui::TextEdit::singleline(&mut self.remote.code).desired_width(90.0).hint_text("pairing"));
-                    if accent_button(ui, "Connect", theme::VIOLET, self.remote.handle.is_none()).clicked() {
-                        self.connect_remote();
+        egui::Frame::default().fill(theme::PANEL_ALT).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("REMOTE COMPUTER").small().strong().color(theme::SAGE));
+            if !self.remote.status.is_empty() {
+                ui.label(RichText::new(&self.remote.status).small().color(theme::TEXT));
+            }
+            if let Some(session) = self.remote.session.clone() {
+                for s in self.remote.shares.clone() {
+                    let writable = s.access == Access::ReadWrite;
+                    let text = format!("▸ {}   {}", s.name, if writable { "read/write" } else { "read-only" });
+                    if ui.add_enabled(!self.busy(), egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0))).clicked() {
+                        self.remote.open = false;
+                        self.set_source(Side::Right, Source::Remote { session: session.clone(), share: s.name, writable });
                     }
-                    if self.remote.handle.is_some() && ui.button("Disconnect").clicked() {
-                        self.disconnect_remote();
-                    }
-                });
-                if !self.remote.status.is_empty() {
-                    ui.label(RichText::new(&self.remote.status).small().color(theme::TEXT_DIM));
                 }
-                if !self.remote.shares.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Shares:").small().color(theme::TEXT_DIM));
-                        let shares = self.remote.shares.clone();
-                        for s in shares {
-                            let selected = self.remote.selected_share.as_deref() == Some(s.name.as_str());
-                            let fill = if selected { theme::VIOLET } else { theme::PANEL };
-                            let label = format!("{} {}", s.name, match s.access {
-                                janus_remote::permissions::Access::ReadOnly => "(ro)",
-                                janus_remote::permissions::Access::ReadWrite => "(rw)",
-                            });
-                            if ui.add(egui::Button::new(RichText::new(label).small()).fill(fill)).clicked() {
-                                self.remote.selected_share = Some(s.name.clone());
-                                if let Some(h) = &self.remote.handle {
-                                    let _ = h.cmd_tx.send(RemoteCommand::Scan { share: s.name.clone(), hash: self.exact_content });
-                                }
-                            }
-                        }
-                    });
-                    if let Some(share) = self.remote.selected_share.clone() {
-                        ui.horizontal(|ui| {
-                            if accent_button(ui, "Pull differing → Left", theme::CORAL, self.left.local_root().is_some()).clicked() {
-                                if let (Some(h), Some(local)) = (&self.remote.handle, self.left.local_root()) {
-                                    let _ = h.cmd_tx.send(RemoteCommand::SyncPull {
-                                        share: share.clone(),
-                                        local_root: local,
-                                        opts: self.opts(),
-                                        mirror: self.mode == SyncMode::Mirror,
-                                    });
-                                    self.tray_state = "syncing";
-                                }
-                            }
-                        });
-                    }
+                if self.remote.shares.is_empty() {
+                    ui.label(RichText::new("That computer is not sharing any folder yet.").small().color(theme::TEXT_DIM));
+                }
+                if ui.add_enabled(!self.busy(), egui::Button::new("Disconnect")).clicked() { self.disconnect_remote(); }
+                return;
+            }
+            let me = self.identity.device_id();
+            let peers: Vec<_> = self.peers.lock().values().filter(|p| p.device_id != Some(me)).cloned().collect();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pairing code").small().color(theme::TEXT_DIM));
+                ui.add(egui::TextEdit::singleline(&mut self.remote.code).desired_width(110.0).hint_text(RichText::new("first time only").color(theme::STONE.gamma_multiply(1.5))));
+            });
+            let enabled = !self.remote.connecting && !self.busy();
+            ui.label(RichText::new(if peers.is_empty() { "Looking for computers on this network..." } else { "On this network" }).small().color(theme::TEXT_DIM));
+            for p in peers {
+                let Some(ip) = p.addresses.iter().find(|a| a.is_ipv4()) else { continue };
+                let addr = format!("{ip}:{}", p.port);
+                ui.horizontal(|ui| {
+                    if accent_button(ui, "Connect", theme::CLAY, enabled).clicked() { self.connect_remote(addr.clone()); }
+                    ui.label(RichText::new(&p.name).strong());
+                    ui.label(RichText::new(&addr).small().color(theme::TEXT_DIM));
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Or by address").small().color(theme::TEXT_DIM));
+                ui.add(egui::TextEdit::singleline(&mut self.remote.addr).desired_width(170.0).hint_text(RichText::new("203.0.113.5:9777").color(theme::STONE.gamma_multiply(1.5))));
+                if accent_button(ui, "Connect", theme::CLAY, enabled && !self.remote.addr.trim().is_empty()).clicked() {
+                    let a = self.remote.addr.trim();
+                    let a = if a.contains(':') { a.to_string() } else { format!("{a}:9777") };
+                    self.connect_remote(a);
                 }
             });
+        });
     }
 
     fn preview_window(&mut self, ctx: &egui::Context) {
-        let Some(plan) = self.plan.clone() else { return };
+        let Some(v) = self.plan.take() else { return };
+        let mut v = v;
         let mut open = self.show_preview;
-        egui::Window::new(RichText::new("  Preview changes").strong())
-            .open(&mut open)
-            .default_width(520.0)
-            .default_height(420.0)
-            .collapsible(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    chip(ui, &format!("{} new", plan.count(ActionKind::CopyNew)), theme::AQUA);
-                    chip(ui, &format!("{} overwrite", plan.count(ActionKind::Overwrite)), theme::AMBER);
-                    chip(ui, &format!("{} delete", plan.count(ActionKind::Delete) + plan.count(ActionKind::DeleteDir)), theme::CORAL);
-                    chip(ui, &format!("{} conflict", plan.count(ActionKind::Conflict)), theme::CORAL);
-                });
+        let mut run = false;
+        let mut resolve: Option<(usize, Direction)> = None;
+        egui::Window::new(RichText::new("  Preview changes").strong()).open(&mut open).default_width(640.0).default_height(440.0).show(ctx, |ui| {
+            let plan = &v.plan;
+            let n = |k| plan.count(k);
+            ui.horizontal(|ui| {
+                chip(ui, &format!("{} new", n(ActionKind::CopyNew)), theme::LIME);
+                chip(ui, &format!("{} overwrite", n(ActionKind::Overwrite)), theme::SAND);
+                chip(ui, &format!("{} delete", n(ActionKind::Delete) + n(ActionKind::DeleteDir)), theme::ROSE);
+                chip(ui, &format!("{} conflict", n(ActionKind::Conflict)), theme::ROSE);
                 ui.label(RichText::new(format!("{} to transfer", human_bytes(plan.bytes_to_copy()))).color(theme::TEXT_DIM).small());
-                ui.separator();
-                let actions: Vec<_> = plan.actions.iter().filter(|a| a.kind != ActionKind::Skip).cloned().collect();
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(300.0).show(ui, |ui| {
-                    for a in &actions {
-                        ui.horizontal(|ui| {
-                            let (sym, col) = action_symbol(a.kind);
-                            ui.label(RichText::new(sym).color(col).monospace());
-                            let dir = match a.direction { Direction::LeftToRight => "→", Direction::RightToLeft => "←" };
-                            ui.label(RichText::new(dir).color(theme::TEXT_DIM).small());
-                            ui.label(RichText::new(&a.rel).color(theme::TEXT));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(&a.detail).small().color(theme::TEXT_DIM));
-                            });
-                        });
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let can_run = !actions.iter().all(|a| a.kind == ActionKind::Conflict) && !self.exec.as_ref().map(|e| e.running).unwrap_or(false);
-                    if accent_button(ui, "Run now", theme::CORAL, can_run).clicked() {
-                        self.run_sync();
-                    }
-                    if plan.has_conflicts() {
-                        ui.label(RichText::new("⚠ conflicts will be skipped until resolved").small().color(theme::AMBER));
-                    }
-                });
             });
+            ui.separator();
+            let h = (ui.available_height() - 50.0).max(120.0);
+            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(h).show_rows(ui, 30.0, v.visible.len(), |ui, range| {
+                for &i in &v.visible[range] {
+                    let a = &plan.actions[i];
+                    ui.horizontal(|ui| {
+                        ui.set_height(30.0);
+                        let (sym, col) = action_symbol(a.kind);
+                        ui.label(RichText::new(sym).color(col).monospace());
+                        if a.kind == ActionKind::Conflict {
+                            if ui.small_button("Left wins →").clicked() { resolve = Some((i, Direction::LeftToRight)); }
+                            if ui.small_button("← Right wins").clicked() { resolve = Some((i, Direction::RightToLeft)); }
+                        } else {
+                            ui.label(RichText::new(if a.direction == Direction::LeftToRight { "→" } else { "←" }).color(theme::TEXT_DIM));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(&a.detail).small().color(theme::TEXT_DIM));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| { ui.add(egui::Label::new(&a.rel).truncate()); });
+                        });
+                    });
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                run = accent_button(ui, "Synchronize now", theme::CLAY, v.runnable > 0 && !self.busy()).clicked();
+                if plan.has_conflicts() {
+                    ui.label(RichText::new("⚠ Unresolved conflicts are left untouched").small().color(theme::SAND));
+                }
+            });
+        });
+        if let Some((i, d)) = resolve {
+            let rel = v.plan.actions[i].rel.clone();
+            if janus_core::compare::resolve_conflict(&mut v.plan, i, d, &self.left.snapshot, &self.right.snapshot) {
+                v.kinds.insert(rel, v.plan.actions[i].kind);
+                v.runnable += 1;
+            } else {
+                self.log(format!("{rel}: a file and a folder share this name; rename one of them"));
+                self.show_log = true;
+            }
+        }
+        self.plan = Some(v);
         self.show_preview = open;
+        if run { self.run_sync(); }
     }
 
     fn host_window(&mut self, ctx: &egui::Context) {
@@ -816,7 +825,7 @@ impl JanusApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Fingerprint:").small().color(theme::TEXT_DIM));
                     ui.label(RichText::new(fingerprint(&self.identity.device_id()))
-                        .small().monospace().color(theme::AQUA));
+                        .small().monospace().color(theme::LIME));
                 });
                 ui.separator();
 
@@ -826,11 +835,12 @@ impl JanusApp {
                     ui.add_enabled(!self.host.running,
                         egui::TextEdit::singleline(&mut self.host.bind_addr).desired_width(150.0));
                     if !self.host.running {
-                        if accent_button(ui, "Start hosting", theme::CORAL, true).clicked() {
+                        if accent_button(ui, "Start hosting", theme::CLAY, true).clicked() {
                             self.start_host();
                         }
                     } else {
-                        ui.label(RichText::new("● live").small().color(theme::AQUA).strong());
+                        ui.label(RichText::new("● live").small().color(theme::SAGE).strong());
+                        if ui.button("Stop").clicked() { self.stop_host(); }
                     }
                 });
                 if !self.host.status.is_empty() {
@@ -841,11 +851,11 @@ impl JanusApp {
                     ui.separator();
                     // Pairing code
                     ui.horizontal(|ui| {
-                        if accent_button(ui, "Generate pairing code", theme::VIOLET, true).clicked() {
+                        if accent_button(ui, "Generate pairing code", theme::SAND, true).clicked() {
                             self.generate_code();
                         }
                         if let Some(code) = &self.host.active_code {
-                            ui.label(RichText::new(code).heading().strong().color(theme::AMBER));
+                            ui.label(RichText::new(code).heading().strong().color(theme::SAND));
                             if ui.button("❐").on_hover_text("Copy").clicked() {
                                 ui.output_mut(|o| o.copied_text = code.replace('-', ""));
                             }
@@ -856,12 +866,12 @@ impl JanusApp {
 
                     ui.separator();
                     // Shared folders
-                    ui.label(RichText::new("SHARED FOLDERS").small().strong().color(theme::AQUA));
+                    ui.label(RichText::new("SHARED FOLDERS").small().strong().color(theme::SAGE));
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.host.new_share_name)
-                            .desired_width(130.0).hint_text("share name (optional)"));
+                            .desired_width(130.0).hint_text(RichText::new("share name (optional)").color(theme::STONE.gamma_multiply(1.5))));
                         ui.checkbox(&mut self.host.new_share_rw, RichText::new("writable").small());
-                        if accent_button(ui, "⊞ Add folder", theme::VIOLET, true).clicked() {
+                        if accent_button(ui, "⊞ Add folder", theme::STONE, true).clicked() {
                             self.add_share();
                         }
                     });
@@ -876,7 +886,7 @@ impl JanusApp {
                                 ui.horizontal(|ui| {
                                     let acc = match s.access {
                                         Access::ReadOnly => ("ro", theme::TEXT_DIM),
-                                        Access::ReadWrite => ("rw", theme::AMBER),
+                                        Access::ReadWrite => ("rw", theme::SAND),
                                     };
                                     ui.label(RichText::new(&s.name).color(theme::TEXT).strong());
                                     ui.label(RichText::new(acc.0).small().color(acc.1));
@@ -890,6 +900,7 @@ impl JanusApp {
                             }
                             if let Some(name) = to_remove {
                                 c.shares.lock().remove(&name);
+                                save_shares(&c);
                                 self.log(format!("Stopped sharing '{name}'"));
                             }
                         }
@@ -897,7 +908,7 @@ impl JanusApp {
 
                     ui.separator();
                     // Paired devices
-                    ui.label(RichText::new("PAIRED DEVICES").small().strong().color(theme::AQUA));
+                    ui.label(RichText::new("PAIRED DEVICES").small().strong().color(theme::SAGE));
                     if let Some(c) = self.host.ctx.clone() {
                         let devices = c.trust.lock().list();
                         if devices.is_empty() {
@@ -937,9 +948,9 @@ impl JanusApp {
                 ui.horizontal(|ui| {
                     // tray-state dot
                     let (dot, label) = match self.tray_state {
-                        "syncing" => (theme::AQUA, "Syncing"),
-                        "synced" => (theme::AQUA, "Up to date"),
-                        "warning" => (theme::AMBER, "Attention"),
+                        "syncing" => (theme::LIME, "Syncing"),
+                        "synced" => (theme::LIME, "Up to date"),
+                        "warning" => (theme::SAND, "Attention"),
                         _ => (theme::TEXT_DIM, "Idle"),
                     };
                     ui.label(RichText::new("●").color(dot));
@@ -951,17 +962,18 @@ impl JanusApp {
                         let frac = p.fraction();
                         ui.add(egui::ProgressBar::new(frac)
                             .desired_width(180.0)
-                            .fill(theme::CORAL)
+                            .fill(theme::CLAY)
                             .text(RichText::new(format!("{:.0}%", frac * 100.0)).small()));
                         ui.label(RichText::new(format!("{} / {}",
                             p.done_files.load(std::sync::atomic::Ordering::Relaxed),
                             p.total_files.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::TEXT_DIM));
-                        ui.label(RichText::new(human_bytes(p.done_bytes.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::AQUA));
+                        ui.label(RichText::new(human_bytes(p.done_bytes.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::LIME));
                         ui.separator();
-                        ui.label(RichText::new(format!("⚡ {}", human_throughput(p.throughput_bps()))).small().color(theme::AQUA));
+                        ui.label(RichText::new(format!("⚡ {}", human_throughput(p.throughput_bps()))).small().color(theme::LIME));
                         let eta = p.eta_secs().map(human_duration).unwrap_or_else(|| "—".into());
                         ui.label(RichText::new(format!("ETA {eta}")).small().color(theme::TEXT_DIM));
                         let cur = p.current();
+                        if p.errors.load(std::sync::atomic::Ordering::Relaxed) > 0 { ui.label(RichText::new(format!("⚠ {}", p.errors.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::SAND)); }
                         if let Some(c) = cur.first() {
                             ui.label(RichText::new(c).small().color(theme::TEXT_DIM).italics());
                         }
@@ -976,10 +988,22 @@ impl JanusApp {
                                 }
                             }
                         });
-                    } else if let Some(s) = &self.last_summary {
-                        ui.label(RichText::new(s).small().color(theme::TEXT));
                     } else {
-                        ui.label(RichText::new("Ready").small().color(theme::TEXT_DIM));
+                        ui.label(RichText::new(self.last_summary.as_deref().unwrap_or("Ready")).small());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).small().color(theme::TEXT_DIM));
+                            if ui.button("Activity").clicked() { self.show_log = !self.show_log; }
+                            if self.updated {
+                                if accent_button(ui, "Restart to finish update", theme::CLAY, true).clicked() { crate::update::restart(&self.exe); }
+                            } else if let Some(v) = self.update.clone() {
+                                let label = if self.updating { "Updating...".to_string() } else { format!("Update to {v}") };
+                                if accent_button(ui, &label, theme::STONE, !self.updating).clicked() {
+                                    self.updating = true;
+                                    let tx = self.tx.clone();
+                                    std::thread::spawn(move || tx.send(Event::Updated(crate::update::install(&v))));
+                                }
+                            }
+                        });
                     }
                 });
             });
@@ -988,11 +1012,11 @@ impl JanusApp {
 
 fn action_symbol(kind: ActionKind) -> (&'static str, Color32) {
     match kind {
-        ActionKind::CopyNew => ("[+]", theme::AQUA),
-        ActionKind::Overwrite => ("[~]", theme::AMBER),
-        ActionKind::Delete | ActionKind::DeleteDir => ("[-]", theme::CORAL),
+        ActionKind::CopyNew => ("[+]", theme::LIME),
+        ActionKind::Overwrite => ("[~]", theme::SAND),
+        ActionKind::Delete | ActionKind::DeleteDir => ("[-]", theme::ROSE),
         ActionKind::CreateDir => ("[d]", theme::TEXT_DIM),
-        ActionKind::Conflict => ("[!]", theme::CORAL),
+        ActionKind::Conflict => ("[!]", theme::ROSE),
         ActionKind::Skip => ("[=]", theme::TEXT_DIM),
     }
 }
@@ -1000,7 +1024,7 @@ fn action_symbol(kind: ActionKind) -> (&'static str, Color32) {
 fn accent_button(ui: &mut egui::Ui, label: &str, color: Color32, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
+        egui::Button::new(RichText::new(label).color(if color == theme::SAND || color == theme::LIME { theme::BG } else { Color32::WHITE }).strong())
             .fill(if enabled { color } else { color.gamma_multiply(0.4) })
             .rounding(Rounding::same(8.0)),
     )

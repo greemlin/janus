@@ -1,0 +1,53 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo test --locked -p janus-core -p janus-remote
+  # Publishes whatever the release for the version in Cargo.toml still lacks.
+  # Published files are never replaced; raise the version to ship a change.
+  package:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, script: macos, probe: Janus-macos-arm64.dmg }
+          - { os: ubuntu-22.04, script: linux, probe: Janus-linux-x64.tar.gz }
+          - { os: ubuntu-22.04, script: windows, probe: Janus-Setup-windows-x64.exe }
+    runs-on: ${{ matrix.os }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          V=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "tag=$V" >> $GITHUB_OUTPUT
+          gh release view $V >/dev/null 2>&1 || gh release create $V --target $GITHUB_SHA --title "Janus $V" --generate-notes || true
+          if gh release view $V --json assets -q '.assets[].name' | grep -qx '${{ matrix.probe }}'; then echo "need=no" >> $GITHUB_OUTPUT; else echo "need=yes" >> $GITHUB_OUTPUT; fi
+      - if: steps.v.outputs.need == 'yes'
+        run: |
+          rustup update stable && rustup default stable
+          case ${{ matrix.script }} in
+            macos) rustup target add aarch64-apple-darwin ;;
+            windows) rustup target add x86_64-pc-windows-gnu; sudo apt-get update && sudo apt-get install -y mingw-w64 nsis ;;
+          esac
+          packaging/${{ matrix.script }}.sh
+          gh release upload ${{ steps.v.outputs.tag }} target/release-assets/*

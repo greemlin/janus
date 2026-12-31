@@ -20,7 +20,7 @@ pub const CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_FRAME: u32 = 8 * 1024 * 1024;
 
 /// Protocol version for forward-compatibility checks during the handshake.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Info about a share exposed to a peer (never reveals the real host path).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -62,12 +62,22 @@ pub enum Message {
     },
 
     // ---- Pairing ----
-    PairRequest {
-        code: String,
+    /// SPAKE2 exchange: the code itself is never sent.
+    PairStart {
+        msg: Vec<u8>,
+    },
+    PairReply {
+        msg: Vec<u8>,
+    },
+    /// Client proves it derived the same key.
+    PairConfirm {
+        mac: [u8; 32],
     },
     PairResult {
         ok: bool,
         message: String,
+        /// Host's own proof, checked by the client before it trusts the host.
+        mac: [u8; 32],
     },
 
     // ---- Share discovery ----
@@ -86,6 +96,8 @@ pub enum Message {
         /// Entries of the remote snapshot (rel-keyed order preserved).
         entries: Vec<FileEntry>,
         message: String,
+        /// More batches follow.
+        more: bool,
         /// Whether the remote scan completed fully (false => never infer deletions).
         complete: bool,
     },
@@ -97,24 +109,29 @@ pub enum Message {
         /// Resume offset in bytes.
         offset: u64,
     },
-    /// Sent before the chunks: total size and the full-file BLAKE3 for verification.
+    /// Sent before the chunks: total size and modified time.
     FileInfo {
         size: u64,
-        blake3: String,
-        mtime: i64,
+        mtime: (i64, u32),
     },
     FileChunk {
         data: Vec<u8>,
     },
-    FileEnd,
+    /// Ends a transfer; BLAKE3 of the whole file (including any resumed part).
+    FileEnd {
+        blake3: [u8; 32],
+    },
 
     // ---- File transfer (push): client sends a file to the host (ReadWrite) ----
     PutFile {
         share: String,
         rel: String,
         size: u64,
-        blake3: String,
-        mtime: i64,
+        mtime: (i64, u32),
+    },
+    MakeDir {
+        share: String,
+        rel: String,
     },
     /// Host's answer to a PutFile: offset to resume from (0 if fresh).
     PutReady {

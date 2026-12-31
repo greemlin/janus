@@ -1,45 +1,12 @@
-//! Concrete transports that carry the framed protocol.
+//! The network transport: QUIC (always encrypted) built on `quinn`.
 //!
-//! Two are provided:
-//! * [`tcp`] — a plain TCP transport used for LAN/direct connections and for the
-//!   integration tests (real OS network stack, loopback).
-//! * [`quic`] — a QUIC transport built on **quinn** (the same QUIC stack that
-//!   `iroh` builds on). See the developer manual for why quinn was chosen over
-//!   wiring the full iroh endpoint for this milestone, and how iroh's relay /
-//!   NAT-traversal endpoint can be layered in later without touching the
-//!   protocol or session code (both are transport-agnostic).
-//!
-//! Application-layer mutual authentication (Ed25519 challenge/response in
-//! [`crate::session`]) is what actually authenticates peers, so the QUIC TLS
-//! layer uses a self-signed certificate purely to establish the encrypted
-//! channel; peer identity is pinned at the app layer, not via a CA.
-
-pub mod tcp {
-    use crate::session::{serve_connection, HostContext};
-    use std::sync::Arc;
-    use tokio::net::{TcpListener, TcpStream};
-
-    /// Bind a TCP listener and serve inbound connections until `shutdown` fires.
-    pub async fn serve(
-        listener: TcpListener,
-        ctx: Arc<HostContext>,
-    ) -> std::io::Result<()> {
-        loop {
-            let (stream, _peer) = listener.accept().await?;
-            let ctx = ctx.clone();
-            tokio::spawn(async move {
-                let _ = serve_connection(stream, ctx).await;
-            });
-        }
-    }
-
-    /// Connect to a host over TCP, returning the raw stream for `Client::connect`.
-    pub async fn connect(addr: &str) -> std::io::Result<TcpStream> {
-        TcpStream::connect(addr).await
-    }
-}
+//! The TLS certificate is self-signed and only sets up the encrypted channel.
+//! Peers are authenticated in [`crate::session`] with Ed25519 signatures that
+//! also cover [`quic::BiStream::binding`], a value unique to this exact TLS
+//! session, so a machine in the middle cannot relay a login.
 
 pub mod quic {
+    use crate::session::{serve_connection, HostContext};
     use quinn::crypto::rustls::QuicClientConfig;
     use quinn::{ClientConfig, Endpoint, ServerConfig};
     use std::net::SocketAddr;
@@ -54,6 +21,28 @@ pub mod quic {
         /// Kept alive so the underlying QUIC connection is not closed while the
         /// stream is in use (dropping the Connection tears down its streams).
         _conn: quinn::Connection,
+    }
+
+    impl BiStream {
+        /// Keying material unique to this TLS session (RFC 5705 exporter).
+        pub fn binding(&self) -> anyhow::Result<[u8; 32]> {
+            let mut out = [0u8; 32];
+            self._conn
+                .export_keying_material(&mut out, b"janus channel binding", b"")
+                .map_err(|_| anyhow::anyhow!("cannot derive channel binding"))?;
+            Ok(out)
+        }
+    }
+
+    fn transport_config() -> Arc<quinn::TransportConfig> {
+        let mut t = quinn::TransportConfig::default();
+        t.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+        t.max_idle_timeout(Some(std::time::Duration::from_secs(30).try_into().unwrap()));
+        t.stream_receive_window((16u32 << 20).into());
+        t.receive_window((64u32 << 20).into());
+        t.send_window(64 << 20);
+        t.max_concurrent_bidi_streams(32u32.into());
+        Arc::new(t)
     }
 
     impl AsyncRead for BiStream {
@@ -140,11 +129,12 @@ pub mod quic {
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], key_der.into())?;
-        server_crypto.alpn_protocols = vec![b"janus/1".to_vec()];
+        server_crypto.alpn_protocols = vec![b"janus/2".to_vec()];
 
-        let server_config = ServerConfig::with_crypto(Arc::new(
+        let mut server_config = ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)?,
         ));
+        server_config.transport_config(transport_config());
         let endpoint = Endpoint::server(server_config, addr)?;
         Ok(endpoint)
     }
@@ -156,30 +146,42 @@ pub mod quic {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(SkipServerVerification(provider())))
             .with_no_client_auth();
-        client_crypto.alpn_protocols = vec![b"janus/1".to_vec()];
+        client_crypto.alpn_protocols = vec![b"janus/2".to_vec()];
 
-        let client_config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
+        let mut client_config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
+        client_config.transport_config(transport_config());
         let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
         endpoint.set_default_client_config(client_config);
         Ok(endpoint)
     }
 
-    /// Accept the next incoming connection and its first bi-stream.
-    pub async fn accept_bi(endpoint: &Endpoint) -> anyhow::Result<BiStream> {
-        let incoming = endpoint.accept().await.ok_or_else(|| anyhow::anyhow!("endpoint closed"))?;
-        let conn = incoming.await?;
-        let (send, recv) = conn.accept_bi().await?;
-        Ok(BiStream { send, recv, _conn: conn })
+    /// Serve connections until the endpoint is closed. Each connection may open
+    /// several streams, which is how many files move at once.
+    pub async fn serve(endpoint: Endpoint, ctx: Arc<HostContext>) {
+        while let Some(incoming) = endpoint.accept().await {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while let Ok((send, recv)) = conn.accept_bi().await {
+                    let stream = BiStream { send, recv, _conn: conn.clone() };
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move {
+                        let Ok(binding) = stream.binding() else { return };
+                        if let Err(e) = serve_connection(stream, binding, ctx).await {
+                            tracing::debug!("session ended: {e}");
+                        }
+                    });
+                }
+            });
+        }
     }
 
-    /// Connect to `addr` and open a bi-stream.
-    pub async fn connect_bi(endpoint: &Endpoint, addr: SocketAddr) -> anyhow::Result<BiStream> {
-        let conn = endpoint.connect(addr, "janus")?.await?;
-        let (mut send, recv) = conn.open_bi().await?;
-        // Nudge the stream open so the server's accept_bi resolves even before the
-        // first protocol frame is written by the caller.
-        use tokio::io::AsyncWriteExt;
-        send.flush().await.ok();
-        Ok(BiStream { send, recv, _conn: conn })
+    pub async fn connect(endpoint: &Endpoint, addr: SocketAddr) -> anyhow::Result<quinn::Connection> {
+        Ok(endpoint.connect(addr, "janus")?.await?)
+    }
+
+    pub async fn open(conn: &quinn::Connection) -> anyhow::Result<BiStream> {
+        let (send, recv) = conn.open_bi().await?;
+        Ok(BiStream { send, recv, _conn: conn.clone() })
     }
 }

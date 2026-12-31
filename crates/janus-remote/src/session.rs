@@ -1,23 +1,24 @@
 //! Host- and client-side session logic that runs over any framed async stream.
 //!
 //! The same code path is exercised in tests over an in-process duplex and over
-//! real TCP/QUIC loopback, so "the actual network protocol" is what the tests
+//! real QUIC loopback, so "the actual network protocol" is what the tests
 //! run. Security properties enforced here:
-//! * Mutual authentication: both peers sign the other's random nonce.
+//! * Mutual authentication: both peers sign the other's nonce, their ids
+//!   and the TLS channel binding.
 //! * Untrusted peers can do nothing except attempt pairing (rate-limited).
 //! * Every file/scan/delete request is permission- and path-checked on the host.
 
 use crate::identity::{DeviceId, Identity};
 use crate::pairing::{PairingManager, TrustStore, TrustedDevice};
-use crate::permissions::{Access, Shares};
+use crate::permissions::Shares;
 use crate::protocol::*;
 use ed25519_dalek::Signature;
 use parking_lot::Mutex;
 use rand::RngCore;
 use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
-use janus_core::hash::hash_file;
 use janus_core::model::{FileEntry, TreeSnapshot};
 
 /// Shared host context used while serving connections.
@@ -59,305 +60,364 @@ fn vec_to_sig(v: &[u8]) -> Option<Signature> {
     Some(Signature::from_bytes(&arr))
 }
 
-/// Serve a single inbound connection to completion.
-pub async fn serve_connection<S>(mut stream: S, ctx: Arc<HostContext>) -> anyhow::Result<()>
+
+/// What each side signs. The role stops a signature being reflected back.
+fn transcript(role: &str, nonce: &[u8; 32], signer: &DeviceId, peer: &DeviceId, binding: &[u8; 32]) -> Vec<u8> {
+    let mut v = format!("janus-auth-v2:{role}:").into_bytes();
+    v.extend_from_slice(nonce);
+    v.extend_from_slice(&signer.0);
+    v.extend_from_slice(&peer.0);
+    v.extend_from_slice(binding);
+    v
+}
+
+/// Partial files are tied to one exact version of a file, so a resumed transfer
+/// can never continue from an older version or a different file.
+fn partial_path(dest: &Path, rel: &str, size: u64, mtime: (i64, u32)) -> PathBuf {
+    let h = blake3::hash(format!("{rel}\0{size}\0{}\0{}", mtime.0, mtime.1).as_bytes()).to_hex();
+    dest.with_file_name(format!(".janus-{}.janus-partial", &h[..20]))
+}
+
+fn mtime_of(m: &std::fs::Metadata) -> (i64, u32) {
+    match m.modified().map(|t| t.duration_since(std::time::UNIX_EPOCH)) {
+        Ok(Ok(d)) => (d.as_secs() as i64, d.subsec_nanos()),
+        Ok(Err(e)) => (-(e.duration().as_secs() as i64), 0),
+        Err(_) => (0, 0),
+    }
+}
+
+/// Hash the first `len` bytes already on disk, leaving the file positioned there.
+async fn hash_prefix(f: &mut tokio::fs::File, len: u64) -> anyhow::Result<blake3::Hasher> {
+    let mut h = blake3::Hasher::new();
+    let mut left = len;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    f.rewind().await?;
+    while left > 0 {
+        let want = (buf.len() as u64).min(left) as usize;
+        let n = f.read(&mut buf[..want]).await?;
+        anyhow::ensure!(n > 0, "file is shorter than expected");
+        h.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(h)
+}
+
+/// Open a partial for writing and return it with its hasher and length.
+async fn open_partial(partial: &Path, size: u64) -> anyhow::Result<(tokio::fs::File, blake3::Hasher, u64)> {
+    if let Some(p) = partial.parent() {
+        tokio::fs::create_dir_all(p).await?;
+    }
+    let mut f = tokio::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(partial).await?;
+    let mut have = f.metadata().await?.len();
+    if have > size {
+        f.set_len(0).await?;
+        have = 0;
+    }
+    let h = hash_prefix(&mut f, have).await?;
+    Ok((f, h, have))
+}
+
+/// Verify, set the time, flush to disk and atomically move into place.
+async fn commit_partial(f: tokio::fs::File, partial: &Path, dest: &Path, ok: bool, mtime: (i64, u32)) -> anyhow::Result<()> {
+    if !ok {
+        drop(f);
+        let _ = tokio::fs::remove_file(partial).await;
+        anyhow::bail!("integrity check failed; the file changed or was damaged in transit");
+    }
+    let f = f.into_std().await;
+    let (partial, dest) = (partial.to_path_buf(), dest.to_path_buf());
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let epoch = std::time::UNIX_EPOCH;
+        let t = if mtime.0 >= 0 {
+            epoch + std::time::Duration::new(mtime.0 as u64, mtime.1.min(999_999_999))
+        } else {
+            epoch - std::time::Duration::from_secs(mtime.0.unsigned_abs())
+        };
+        f.set_times(std::fs::FileTimes::new().set_modified(t))?;
+        f.sync_all()?;
+        drop(f);
+        janus_core::execute::replace(&partial, &dest)
+    })
+    .await??;
+    Ok(())
+}
+
+/// Stream a file from `offset`, then its full hash. `tick` runs per chunk and
+/// may abort. Returns an error if the file changed meanwhile.
+async fn stream_out<S: AsyncWrite + Unpin>(
+    stream: &mut S, path: &Path, offset: u64, size: u64, mtime: (i64, u32), tick: &mut (dyn FnMut(u64) -> bool + Send),
+) -> anyhow::Result<()> {
+    let mut f = tokio::fs::File::open(path).await?;
+    let mut h = hash_prefix(&mut f, offset).await?;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut sent = offset;
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 { break; }
+        h.update(&buf[..n]);
+        write_msg(stream, &Message::FileChunk { data: buf[..n].to_vec() }).await?;
+        sent += n as u64;
+        anyhow::ensure!(tick(n as u64), "cancelled");
+    }
+    let m = tokio::fs::metadata(path).await?;
+    anyhow::ensure!(sent == size && m.len() == size && mtime_of(&m) == mtime, "file changed while it was being sent; compare again");
+    write_msg(stream, &Message::FileEnd { blake3: *h.finalize().as_bytes() }).await?;
+    Ok(())
+}
+
+/// Serve one authenticated stream to completion. `binding` identifies the
+/// encrypted channel it runs on.
+pub async fn serve_connection<S>(mut stream: S, binding: [u8; 32], ctx: Arc<HostContext>) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // ---- Handshake ----
-    let client_hello = read_msg(&mut stream).await?;
-    let (client_id, _client_name, client_nonce) = match client_hello {
+    let s = &mut stream;
+    let (client_id, client_name, client_nonce) = match read_msg(s).await? {
         Message::ClientHello { version, device_id, name, nonce } => {
             if version != PROTOCOL_VERSION {
-                write_msg(&mut stream, &Message::AuthResult {
+                write_msg(s, &Message::AuthResult {
                     ok: false, trusted: false,
-                    message: format!("unsupported protocol version {version}"),
+                    message: "the two computers run different Janus versions; update both".into(),
                 }).await?;
                 anyhow::bail!("version mismatch");
             }
-            (device_id, name, nonce)
+            (device_id, name.chars().take(64).collect::<String>(), nonce)
         }
         _ => anyhow::bail!("expected ClientHello"),
     };
-
-    // Server signs the client's nonce, and sends its own nonce.
+    let my_id = ctx.identity.device_id();
     let server_nonce = random_nonce();
-    let server_sig = ctx.identity.sign(&client_nonce);
-    write_msg(&mut stream, &Message::ServerHello {
+    write_msg(s, &Message::ServerHello {
         version: PROTOCOL_VERSION,
-        device_id: ctx.identity.device_id(),
+        device_id: my_id,
         name: ctx.name.clone(),
         nonce: server_nonce,
-        sig: sig_to_vec(&server_sig),
+        sig: sig_to_vec(&ctx.identity.sign(&transcript("host", &client_nonce, &my_id, &client_id, &binding))),
     }).await?;
-
-    // Client proves itself by signing server nonce.
-    let client_sig = match read_msg(&mut stream).await? {
-        Message::ClientAuth { sig } => sig,
-        _ => anyhow::bail!("expected ClientAuth"),
-    };
-    let client_sig = vec_to_sig(&client_sig).ok_or_else(|| anyhow::anyhow!("bad client signature"))?;
-    if !Identity::verify(&client_id, &server_nonce, &client_sig) {
-        write_msg(&mut stream, &Message::AuthResult {
-            ok: false, trusted: false, message: "authentication failed".into(),
-        }).await?;
-        anyhow::bail!("client auth failed");
-    }
-
-    let mut trusted = ctx.trust.lock().is_trusted(&client_id);
-    write_msg(&mut stream, &Message::AuthResult {
-        ok: true, trusted,
-        message: if trusted { "welcome back".into() } else { "pairing required".into() },
+    let Message::ClientAuth { sig } = read_msg(s).await? else { anyhow::bail!("expected ClientAuth") };
+    let good = vec_to_sig(&sig).is_some_and(|sig| {
+        Identity::verify(&client_id, &transcript("client", &server_nonce, &client_id, &my_id, &binding), &sig)
+    });
+    let trusted = good && ctx.trust.lock().is_trusted(&client_id);
+    write_msg(s, &Message::AuthResult {
+        ok: good, trusted,
+        message: if !good { "authentication failed" } else if trusted { "welcome back" } else { "pairing required" }.into(),
     }).await?;
+    anyhow::ensure!(good, "client auth failed");
 
-    // ---- Request loop ----
     loop {
-        let msg = match read_msg(&mut stream).await {
+        let msg = match read_msg(s).await {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-
-        // Untrusted peers may ONLY attempt pairing.
-        if !trusted {
-            match msg {
-                Message::PairRequest { code } => {
-                    match ctx.pairing.try_pair(&code) {
-                        Ok(()) => {
-                            let dev = TrustedDevice {
-                                id: client_id,
-                                name: _client_name.clone(),
-                                paired_at: now_unix(),
-                            };
-                            {
-                                let mut ts = ctx.trust.lock();
-                                ts.trust(dev);
-                                if let Some(p) = &ctx.trust_path {
-                                    let _ = ts.save(p);
-                                }
-                            }
-                            trusted = true;
-                            write_msg(&mut stream, &Message::PairResult { ok: true, message: "paired".into() }).await?;
-                        }
-                        Err(e) => {
-                            write_msg(&mut stream, &Message::PairResult { ok: false, message: e.to_string() }).await?;
-                        }
-                    }
-                }
-                _ => {
-                    write_msg(&mut stream, &Message::Error { message: "not paired".into() }).await?;
-                }
-            }
+        if let Message::PairStart { msg } = msg {
+            host_pair(s, &ctx, &client_id, &client_name, &binding, &msg).await?;
             continue;
         }
-
-        // Trusted peer requests.
+        // Checked on every request, so revoking a device takes effect at once.
+        if !ctx.trust.lock().is_trusted(&client_id) {
+            write_msg(s, &Message::Error { message: "not paired".into() }).await?;
+            continue;
+        }
         match msg {
             Message::ListShares => {
                 let shares = ctx.shares.lock().list().into_iter()
-                    .map(|s| ShareInfo { name: s.name, access: s.access })
-                    .collect();
-                write_msg(&mut stream, &Message::ShareList { shares }).await?;
+                    .map(|s| ShareInfo { name: s.name, access: s.access }).collect();
+                write_msg(s, &Message::ShareList { shares }).await?;
             }
             Message::ScanShare { share, hash } => {
                 let root = ctx.shares.lock().get(&share).map(|s| s.root.clone());
-                match root {
-                    Some(root) => {
-                        let opts = janus_core::scan::ScanOptions { hash, include_hidden: true };
-                        let res = janus_core::scan::scan(&root, opts, Arc::new(std::sync::atomic::AtomicBool::new(false)));
-                        let entries: Vec<FileEntry> = res.snapshot.entries.into_values().collect();
-                        write_msg(&mut stream, &Message::ScanResult {
-                            ok: res.complete, entries,
-                            message: if res.complete { String::new() } else { "scan incomplete".into() },
-                            complete: res.complete,
-                        }).await?;
-                    }
-                    None => {
-                        write_msg(&mut stream, &Message::ScanResult {
-                            ok: false, entries: vec![], message: "no such share".into(), complete: false,
-                        }).await?;
-                    }
+                let Some(root) = root else {
+                    write_msg(s, &Message::Error { message: "no such share".into() }).await?;
+                    continue;
+                };
+                let res = tokio::task::spawn_blocking(move || {
+                    let opts = janus_core::scan::ScanOptions { hash, include_hidden: true };
+                    janus_core::scan::scan(&root, opts, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+                }).await?;
+                // Real host paths stay private: only the number of problems is sent.
+                let message = if res.complete { String::new() } else { format!("{} item(s) could not be read on the remote computer", res.errors.len()) };
+                let mut it = res.snapshot.entries.into_values().peekable();
+                loop {
+                    let entries: Vec<FileEntry> = it.by_ref().take(1000).collect();
+                    let more = it.peek().is_some();
+                    write_msg(s, &Message::ScanResult { ok: true, entries, message: message.clone(), more, complete: res.complete }).await?;
+                    if !more { break; }
                 }
             }
             Message::GetFile { share, rel, offset } => {
-                let resolved = ctx.shares.lock().resolve(&share, &rel, false);
-                match resolved {
-                    Ok(path) => {
-                        if let Err(e) = send_file(&mut stream, &path, offset).await {
-                            write_msg(&mut stream, &Message::Error { message: format!("read failed: {e}") }).await?;
+                let meta = match ctx.shares.lock().resolve(&share, &rel, false).map_err(|e| e.to_string()) {
+                    Ok(p) => std::fs::metadata(&p).map(|m| (p, m)).map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                match meta {
+                    Ok((p, m)) if m.is_file() && offset <= m.len() => {
+                        let (size, mtime) = (m.len(), mtime_of(&m));
+                        write_msg(s, &Message::FileInfo { size, mtime }).await?;
+                        if let Err(e) = stream_out(s, &p, offset, size, mtime, &mut |_| true).await {
+                            write_msg(s, &Message::Error { message: e.to_string() }).await?;
                         }
                     }
-                    Err(e) => {
-                        write_msg(&mut stream, &Message::Error { message: e.to_string() }).await?;
-                    }
+                    Ok(_) => write_msg(s, &Message::Error { message: "file changed; compare again".into() }).await?,
+                    Err(message) => write_msg(s, &Message::Error { message }).await?,
                 }
             }
-            Message::PutFile { share, rel, size, blake3, mtime } => {
-                let resolved = ctx.shares.lock().resolve(&share, &rel, true);
-                match resolved {
+            Message::PutFile { share, rel, size, mtime } => {
+                let r = ctx.shares.lock().resolve(&share, &rel, true).map_err(|e| e.to_string());
+                let opened = match r {
                     Ok(path) => {
-                        match recv_file(&mut stream, &path, size, &blake3, mtime).await {
-                            Ok(()) => write_msg(&mut stream, &Message::PutResult { ok: true, message: "ok".into() }).await?,
-                            Err(e) => write_msg(&mut stream, &Message::PutResult { ok: false, message: e.to_string() }).await?,
+                        let partial = partial_path(&path, &rel, size, mtime);
+                        open_partial(&partial, size).await.map(|o| (path, partial, o)).map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e),
+                };
+                let result = match opened {
+                    // Nothing is sent after a refusal, so the stream stays in step.
+                    Err(e) => Err(e),
+                    Ok((path, partial, (mut f, mut h, have))) => {
+                        write_msg(s, &Message::PutReady { offset: have }).await?;
+                        let mut failed: Option<String> = None;
+                        let mut got = have;
+                        let sum = loop {
+                            match read_msg(s).await? {
+                                Message::FileChunk { data } => {
+                                    got += data.len() as u64;
+                                    if got > size { anyhow::bail!("peer sent more data than announced"); }
+                                    h.update(&data);
+                                    if failed.is_none() {
+                                        if let Err(e) = f.write_all(&data).await { failed = Some(e.to_string()); }
+                                    }
+                                }
+                                Message::FileEnd { blake3 } => break blake3,
+                                _ => anyhow::bail!("unexpected message during upload"),
+                            }
+                        };
+                        if failed.is_none() { failed = f.flush().await.err().map(|e| e.to_string()); }
+                        match failed {
+                            Some(e) => Err(e),
+                            None => commit_partial(f, &partial, &path, got == size && *h.finalize().as_bytes() == sum, mtime).await.map_err(|e| e.to_string()),
                         }
                     }
-                    Err(e) => {
-                        // consume nothing; report error
-                        write_msg(&mut stream, &Message::PutResult { ok: false, message: e.to_string() }).await?;
-                    }
-                }
+                };
+                write_msg(s, &Message::PutResult { ok: result.is_ok(), message: result.err().unwrap_or_default() }).await?;
+            }
+            Message::MakeDir { share, rel } => {
+                let r = ctx.shares.lock().resolve(&share, &rel, true).map_err(|e| e.to_string())
+                    .and_then(|p| std::fs::create_dir_all(p).map_err(|e| e.to_string()));
+                write_msg(s, &Message::PutResult { ok: r.is_ok(), message: r.err().unwrap_or_default() }).await?;
             }
             Message::DeletePath { share, rel } => {
-                let resolved = ctx.shares.lock().resolve(&share, &rel, true);
-                match resolved {
-                    Ok(path) => {
-                        let r = if path.exists() { trash::delete(&path).map_err(|e| e.to_string()) } else { Ok(()) };
-                        match r {
-                            Ok(()) => write_msg(&mut stream, &Message::DeleteResult { ok: true, message: "ok".into() }).await?,
-                            Err(e) => write_msg(&mut stream, &Message::DeleteResult { ok: false, message: e }).await?,
-                        }
-                    }
-                    Err(e) => write_msg(&mut stream, &Message::DeleteResult { ok: false, message: e.to_string() }).await?,
-                }
+                let r = ctx.shares.lock().resolve(&share, &rel, true).map_err(|e| e.to_string());
+                let r = match r {
+                    Ok(p) => tokio::task::spawn_blocking(move || {
+                        if p.symlink_metadata().is_ok() { trash::delete(&p).map_err(|e| e.to_string()) } else { Ok(()) }
+                    }).await?,
+                    Err(e) => Err(e),
+                };
+                write_msg(s, &Message::DeleteResult { ok: r.is_ok(), message: r.err().unwrap_or_default() }).await?;
             }
-            Message::Error { .. } => break,
-            _ => {
-                write_msg(&mut stream, &Message::Error { message: "unexpected message".into() }).await?;
-            }
+            Message::Error { .. } => return Ok(()),
+            _ => anyhow::bail!("unexpected message"),
         }
     }
-    Ok(())
 }
 
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+fn spake_ids(client: &DeviceId, host: &DeviceId, binding: &[u8; 32]) -> (spake2::Identity, spake2::Identity) {
+    let bind = |id: &DeviceId| [&id.0[..], &binding[..]].concat();
+    (spake2::Identity::new(&bind(client)), spake2::Identity::new(&bind(host)))
 }
 
-/// Host side: stream a file from `offset` to the client with integrity info.
-async fn send_file<S: AsyncWrite + Unpin>(stream: &mut S, path: &Path, offset: u64) -> anyhow::Result<()> {
-    use tokio::io::AsyncReadExt;
-    let meta = tokio::fs::metadata(path).await?;
-    let size = meta.len();
-    let full_hash = {
-        let p = path.to_path_buf();
-        tokio::task::spawn_blocking(move || hash_file(&p)).await??
+fn pair_mac(key: &[u8], role: &str) -> blake3::Hash {
+    let k = blake3::derive_key("janus pairing confirmation v2", key);
+    blake3::keyed_hash(&k, role.as_bytes())
+}
+
+async fn host_pair<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S, ctx: &HostContext, client: &DeviceId, name: &str, binding: &[u8; 32], msg: &[u8],
+) -> anyhow::Result<()> {
+    let refuse = |message: String| Message::PairResult { ok: false, message, mac: [0; 32] };
+    let code = match ctx.pairing.current() {
+        Ok(c) => c,
+        Err(e) => { write_msg(s, &refuse(e.to_string())).await?; return Ok(()); }
     };
-    let mtime = meta.modified().ok()
-        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    write_msg(stream, &Message::FileInfo { size, blake3: full_hash, mtime }).await?;
-
-    let mut f = tokio::fs::File::open(path).await?;
-    if offset > 0 {
-        use tokio::io::AsyncSeekExt;
-        f.seek(std::io::SeekFrom::Start(offset)).await?;
+    let (a, b) = spake_ids(client, &ctx.identity.device_id(), binding);
+    let (state, reply) = spake2::Spake2::<spake2::Ed25519Group>::start_b(&spake2::Password::new(code.as_bytes()), &a, &b);
+    let Ok(key) = state.finish(msg) else { anyhow::bail!("bad pairing message") };
+    write_msg(s, &Message::PairReply { msg: reply }).await?;
+    let Message::PairConfirm { mac } = read_msg(s).await? else { anyhow::bail!("expected PairConfirm") };
+    // blake3::Hash equality is constant-time.
+    if let Err(e) = ctx.pairing.finish(&code, pair_mac(&key, "client") == blake3::Hash::from(mac)) {
+        write_msg(s, &refuse(e.to_string())).await?;
+        return Ok(());
     }
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    loop {
-        let n = f.read(&mut buf).await?;
-        if n == 0 {
-            break;
+    {
+        let mut ts = ctx.trust.lock();
+        ts.trust(TrustedDevice { id: *client, name: name.to_string(), paired_at: now_unix() });
+        if let Some(p) = &ctx.trust_path {
+            if let Err(e) = ts.save(p) { tracing::warn!("cannot save paired devices: {e}"); }
         }
-        write_msg(stream, &Message::FileChunk { data: buf[..n].to_vec() }).await?;
     }
-    write_msg(stream, &Message::FileEnd).await?;
+    write_msg(s, &Message::PairResult { ok: true, message: "paired".into(), mac: *pair_mac(&key, "host").as_bytes() }).await?;
     Ok(())
 }
 
-/// Host side: receive a pushed file into `path` using temp + atomic rename,
-/// verifying the BLAKE3 and preserving mtime.
-#[allow(deprecated)]
-async fn recv_file<S: AsyncRead + Unpin>(stream: &mut S, path: &Path, _size: u64, expect_hash: &str, mtime: i64) -> anyhow::Result<()> {
-    // Note: PutReady is sent by the higher-level flow in the client helper; here
-    // we read chunks directly since the host already resolved the path.
-    use tokio::io::AsyncWriteExt;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let tmp = path.with_extension("janus-partial");
-    let mut out = tokio::fs::File::create(&tmp).await?;
-    let mut hasher = blake3::Hasher::new();
-    loop {
-        match read_msg(stream).await? {
-            Message::FileChunk { data } => {
-                hasher.update(&data);
-                out.write_all(&data).await?;
-            }
-            Message::FileEnd => break,
-            _ => anyhow::bail!("unexpected message during file upload"),
-        }
-    }
-    out.flush().await?;
-    out.sync_all().await?;
-    drop(out);
-    let got = hasher.finalize().to_hex().to_string();
-    if got != expect_hash {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        anyhow::bail!("integrity check failed");
-    }
-    tokio::fs::rename(&tmp, path).await?;
-    let ft = filetime::FileTime::from_unix_time(mtime, 0);
-    let p = path.to_path_buf();
-    let _ = tokio::task::spawn_blocking(move || filetime::set_file_mtime(&p, ft)).await;
-    Ok(())
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-
-/// Client-side wrapper over a connected stream.
+/// Client side of one stream. After any transfer error the stream may be out of
+/// step: drop it and open a new one (see [`crate::sync::RemoteSession`]).
 pub struct Client<S> {
     stream: S,
-    pub server_id: Option<DeviceId>,
+    binding: [u8; 32],
+    my_id: DeviceId,
+    pub server_id: DeviceId,
     pub server_name: String,
     pub trusted: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     /// Perform the mutual-auth handshake as the client.
-    pub async fn connect(mut stream: S, identity: &Identity, name: &str) -> anyhow::Result<Client<S>> {
-        let client_nonce = random_nonce();
-        write_msg(&mut stream, &Message::ClientHello {
-            version: PROTOCOL_VERSION,
-            device_id: identity.device_id(),
-            name: name.to_string(),
-            nonce: client_nonce,
-        }).await?;
-
-        let (server_id, server_name, server_nonce, server_sig) = match read_msg(&mut stream).await? {
+    pub async fn connect(mut stream: S, binding: [u8; 32], identity: &Identity, name: &str) -> anyhow::Result<Client<S>> {
+        let my_id = identity.device_id();
+        let nonce = random_nonce();
+        write_msg(&mut stream, &Message::ClientHello { version: PROTOCOL_VERSION, device_id: my_id, name: name.into(), nonce }).await?;
+        let (server_id, server_name, server_nonce, sig) = match read_msg(&mut stream).await? {
             Message::ServerHello { device_id, name, nonce, sig, .. } => (device_id, name, nonce, sig),
-            Message::AuthResult { message, .. } => anyhow::bail!("server rejected: {message}"),
+            Message::AuthResult { message, .. } => anyhow::bail!(message),
             _ => anyhow::bail!("expected ServerHello"),
         };
-        let server_sig = vec_to_sig(&server_sig).ok_or_else(|| anyhow::anyhow!("bad server signature"))?;
-        if !Identity::verify(&server_id, &client_nonce, &server_sig) {
-            anyhow::bail!("server authentication failed");
-        }
-
-        let my_sig = identity.sign(&server_nonce);
-        write_msg(&mut stream, &Message::ClientAuth { sig: sig_to_vec(&my_sig) }).await?;
-
-        let (ok, trusted) = match read_msg(&mut stream).await? {
-            Message::AuthResult { ok, trusted, .. } => (ok, trusted),
+        let good = vec_to_sig(&sig).is_some_and(|sig| Identity::verify(&server_id, &transcript("host", &nonce, &server_id, &my_id, &binding), &sig));
+        anyhow::ensure!(good, "the remote computer could not prove its identity");
+        let sig = identity.sign(&transcript("client", &server_nonce, &my_id, &server_id, &binding));
+        write_msg(&mut stream, &Message::ClientAuth { sig: sig_to_vec(&sig) }).await?;
+        match read_msg(&mut stream).await? {
+            Message::AuthResult { ok: true, trusted, .. } => Ok(Client { stream, binding, my_id, server_id, server_name, trusted }),
+            Message::AuthResult { message, .. } => anyhow::bail!(message),
             _ => anyhow::bail!("expected AuthResult"),
-        };
-        if !ok {
-            anyhow::bail!("authentication failed");
         }
-        Ok(Client { stream, server_id: Some(server_id), server_name, trusted })
     }
 
     pub async fn pair(&mut self, code: &str) -> anyhow::Result<()> {
-        write_msg(&mut self.stream, &Message::PairRequest { code: code.to_string() }).await?;
+        let code = crate::pairing::normalize_code(code);
+        let (a, b) = spake_ids(&self.my_id, &self.server_id, &self.binding);
+        let (state, msg) = spake2::Spake2::<spake2::Ed25519Group>::start_a(&spake2::Password::new(code.as_bytes()), &a, &b);
+        write_msg(&mut self.stream, &Message::PairStart { msg }).await?;
+        let reply = match read_msg(&mut self.stream).await? {
+            Message::PairReply { msg } => msg,
+            Message::PairResult { message, .. } => anyhow::bail!(message),
+            _ => anyhow::bail!("unexpected pairing response"),
+        };
+        let key = state.finish(&reply).map_err(|_| anyhow::anyhow!("bad pairing message"))?;
+        write_msg(&mut self.stream, &Message::PairConfirm { mac: *pair_mac(&key, "client").as_bytes() }).await?;
         match read_msg(&mut self.stream).await? {
-            Message::PairResult { ok: true, .. } => {
+            Message::PairResult { ok: true, mac, .. } if pair_mac(&key, "host") == blake3::Hash::from(mac) => {
                 self.trusted = true;
                 Ok(())
             }
-            Message::PairResult { ok: false, message } => anyhow::bail!("pairing failed: {message}"),
-            _ => anyhow::bail!("unexpected pairing response"),
+            Message::PairResult { ok: false, message, .. } => anyhow::bail!(message),
+            _ => anyhow::bail!("the remote computer does not know this pairing code"),
         }
     }
 
@@ -370,120 +430,92 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         }
     }
 
-    pub async fn scan(&mut self, share: &str, hash: bool) -> anyhow::Result<(TreeSnapshot, bool)> {
-        write_msg(&mut self.stream, &Message::ScanShare { share: share.to_string(), hash }).await?;
-        match read_msg(&mut self.stream).await? {
-            Message::ScanResult { entries, complete, .. } => {
-                let mut snap = TreeSnapshot::new(PathBuf::from(format!("remote:{share}")));
-                for e in entries {
-                    snap.entries.insert(e.rel.clone(), e);
+    /// Ask the host to scan its own disk. Returns the listing, whether it is
+    /// complete, and a note about problems.
+    pub async fn scan(&mut self, share: &str, hash: bool) -> anyhow::Result<(TreeSnapshot, bool, String)> {
+        write_msg(&mut self.stream, &Message::ScanShare { share: share.into(), hash }).await?;
+        let mut snap = TreeSnapshot::new(PathBuf::from(format!("remote:{}/{share}", self.server_id.to_hex())));
+        loop {
+            match read_msg(&mut self.stream).await? {
+                Message::ScanResult { entries, complete, more, message, .. } => {
+                    for e in entries {
+                        // Never let a peer name a path outside the chosen folder.
+                        if !e.rel.split('/').any(|c| c == "..") { snap.entries.insert(e.rel.clone(), e); }
+                    }
+                    if !more { return Ok((snap, complete, message)); }
                 }
-                Ok((snap, complete))
+                Message::Error { message } => anyhow::bail!(message),
+                _ => anyhow::bail!("unexpected response"),
             }
-            Message::Error { message } => anyhow::bail!(message),
-            _ => anyhow::bail!("unexpected response"),
         }
     }
 
-    /// Pull a file from the host into `dest`, resuming from any existing partial,
-    /// using temp + atomic rename and verifying integrity.
-    #[allow(deprecated)]
-    pub async fn get_file(&mut self, share: &str, rel: &str, dest: &Path) -> anyhow::Result<u64> {
-        use tokio::io::AsyncWriteExt;
-        let partial = dest.with_extension("janus-partial");
-        let resume_from = tokio::fs::metadata(&partial).await.map(|m| m.len()).unwrap_or(0);
-
-        write_msg(&mut self.stream, &Message::GetFile {
-            share: share.to_string(), rel: rel.to_string(), offset: resume_from,
-        }).await?;
-
-        let (size, expect_hash, mtime) = match read_msg(&mut self.stream).await? {
-            Message::FileInfo { size, blake3, mtime } => (size, blake3, mtime),
-            Message::Error { message } => anyhow::bail!(message),
+    /// Download a file, resuming a partial of the same version if there is one.
+    /// `tick` receives transferred bytes and returns false to stop.
+    pub async fn get_file(&mut self, share: &str, e: &FileEntry, dest: &Path, tick: &mut (dyn FnMut(u64) -> bool + Send)) -> anyhow::Result<u64> {
+        let mt = (e.mtime, e.mtime_nanos);
+        let partial = partial_path(dest, &e.rel, e.size, mt);
+        let (mut f, mut h, have) = open_partial(&partial, e.size).await?;
+        write_msg(&mut self.stream, &Message::GetFile { share: share.into(), rel: e.rel.clone(), offset: have }).await?;
+        match read_msg(&mut self.stream).await? {
+            Message::FileInfo { size, mtime } if size == e.size && mtime == mt => {}
+            Message::Error { message } => { drop(f); let _ = tokio::fs::remove_file(&partial).await; anyhow::bail!(message) }
+            Message::FileInfo { .. } => { drop(f); let _ = tokio::fs::remove_file(&partial).await; anyhow::bail!("file changed on the remote computer; compare again") }
             _ => anyhow::bail!("expected FileInfo"),
-        };
-
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
         }
-        // Open the partial for append when resuming, else create fresh.
-        let mut out = if resume_from > 0 {
-            tokio::fs::OpenOptions::new().append(true).open(&partial).await?
-        } else {
-            tokio::fs::File::create(&partial).await?
-        };
-
-        let mut written = resume_from;
-        loop {
+        anyhow::ensure!(tick(have), "cancelled");
+        let mut got = have;
+        let sum = loop {
             match read_msg(&mut self.stream).await? {
                 Message::FileChunk { data } => {
-                    out.write_all(&data).await?;
-                    written += data.len() as u64;
+                    got += data.len() as u64;
+                    anyhow::ensure!(got <= e.size, "remote sent too much data");
+                    h.update(&data);
+                    f.write_all(&data).await?;
+                    if !tick(data.len() as u64) { f.flush().await?; anyhow::bail!("cancelled"); }
                 }
-                Message::FileEnd => break,
+                Message::FileEnd { blake3 } => break blake3,
                 Message::Error { message } => anyhow::bail!(message),
                 _ => anyhow::bail!("unexpected message during download"),
             }
-        }
-        out.flush().await?;
-        out.sync_all().await?;
-        drop(out);
-
-        // Verify integrity of the full assembled file.
-        let p = partial.clone();
-        let got = tokio::task::spawn_blocking(move || hash_file(&p)).await??;
-        if got != expect_hash {
-            anyhow::bail!("integrity verification failed (expected {expect_hash}, got {got})");
-        }
-        let _ = size; // size is informational; hash is authoritative
-        tokio::fs::rename(&partial, dest).await?;
-        let ft = filetime::FileTime::from_unix_time(mtime, 0);
-        let d = dest.to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || filetime::set_file_mtime(&d, ft)).await;
-        Ok(written)
+        };
+        f.flush().await?;
+        commit_partial(f, &partial, dest, got == e.size && *h.finalize().as_bytes() == sum, mt).await?;
+        Ok(got)
     }
 
-    /// Push a local file to a ReadWrite host share.
-    pub async fn put_file(&mut self, share: &str, rel: &str, local: &Path) -> anyhow::Result<()> {
-        use tokio::io::AsyncReadExt;
-        let meta = tokio::fs::metadata(local).await?;
-        let size = meta.len();
-        let mtime = meta.modified().ok()
-            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64).unwrap_or(0);
-        let lp = local.to_path_buf();
-        let hash = tokio::task::spawn_blocking(move || hash_file(&lp)).await??;
-
-        write_msg(&mut self.stream, &Message::PutFile {
-            share: share.to_string(), rel: rel.to_string(), size, blake3: hash, mtime,
-        }).await?;
-
-        let mut f = tokio::fs::File::open(local).await?;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            let n = f.read(&mut buf).await?;
-            if n == 0 { break; }
-            write_msg(&mut self.stream, &Message::FileChunk { data: buf[..n].to_vec() }).await?;
-        }
-        write_msg(&mut self.stream, &Message::FileEnd).await?;
-
-        match read_msg(&mut self.stream).await? {
-            Message::PutResult { ok: true, .. } => Ok(()),
-            Message::PutResult { ok: false, message } => anyhow::bail!(message),
+    /// Upload a file to a writable share, resuming on the host's partial.
+    pub async fn put_file(&mut self, share: &str, rel: &str, local: &Path, tick: &mut (dyn FnMut(u64) -> bool + Send)) -> anyhow::Result<u64> {
+        let m = tokio::fs::metadata(local).await?;
+        let (size, mtime) = (m.len(), mtime_of(&m));
+        write_msg(&mut self.stream, &Message::PutFile { share: share.into(), rel: rel.into(), size, mtime }).await?;
+        let offset = match read_msg(&mut self.stream).await? {
+            Message::PutReady { offset } if offset <= size => offset,
+            Message::PutResult { message, .. } | Message::Error { message } => anyhow::bail!(message),
             _ => anyhow::bail!("unexpected put response"),
-        }
+        };
+        anyhow::ensure!(tick(offset), "cancelled");
+        stream_out(&mut self.stream, local, offset, size, mtime, tick).await?;
+        self.expect_ok().await?;
+        Ok(size)
     }
 
+    pub async fn make_dir(&mut self, share: &str, rel: &str) -> anyhow::Result<()> {
+        write_msg(&mut self.stream, &Message::MakeDir { share: share.into(), rel: rel.into() }).await?;
+        self.expect_ok().await
+    }
+
+    /// Move a remote file or folder to that computer's Trash / Recycle Bin.
     pub async fn delete(&mut self, share: &str, rel: &str) -> anyhow::Result<()> {
-        write_msg(&mut self.stream, &Message::DeletePath { share: share.to_string(), rel: rel.to_string() }).await?;
-        match read_msg(&mut self.stream).await? {
-            Message::DeleteResult { ok: true, .. } => Ok(()),
-            Message::DeleteResult { ok: false, message } => anyhow::bail!(message),
-            _ => anyhow::bail!("unexpected delete response"),
-        }
+        write_msg(&mut self.stream, &Message::DeletePath { share: share.into(), rel: rel.into() }).await?;
+        self.expect_ok().await
     }
 
-    pub fn is_share_writable(shares: &[ShareInfo], name: &str) -> bool {
-        shares.iter().any(|s| s.name == name && s.access == Access::ReadWrite)
+    async fn expect_ok(&mut self) -> anyhow::Result<()> {
+        match read_msg(&mut self.stream).await? {
+            Message::PutResult { ok: true, .. } | Message::DeleteResult { ok: true, .. } => Ok(()),
+            Message::PutResult { message, .. } | Message::DeleteResult { message, .. } | Message::Error { message } => anyhow::bail!(message),
+            _ => anyhow::bail!("unexpected response"),
+        }
     }
 }

@@ -48,71 +48,52 @@ Janus does exactly one thing and does it well: it compares two folders — a
   or failed file is reported and the rest of the run continues. A scan error or a
   disconnected source is **never** interpreted as "delete everything".
 
+## Download
+
+| System | Install | Other |
+|---|---|---|
+| Windows 10/11 (x64) | [**Janus-Setup-windows-x64.exe**](https://github.com/greemlin/janus/releases/latest/download/Janus-Setup-windows-x64.exe) | [portable .exe](https://github.com/greemlin/janus/releases/latest/download/janus-windows-x64.exe) |
+| macOS 11+ (Apple Silicon) | [**Janus-macos-arm64.dmg**](https://github.com/greemlin/janus/releases/latest/download/Janus-macos-arm64.dmg) | [.zip](https://github.com/greemlin/janus/releases/latest/download/Janus-macos-arm64.zip) |
+| Linux (x64) | [**Janus-linux-x64.tar.gz**](https://github.com/greemlin/janus/releases/latest/download/Janus-linux-x64.tar.gz) | [single binary](https://github.com/greemlin/janus/releases/latest/download/janus-linux-x64) |
+
+These links always point to the newest version. All versions, with SHA-256
+checksums, are on the [releases page](https://github.com/greemlin/janus/releases).
+
+**Updates:** Janus checks for a new version when it starts and shows an *Update*
+button. One click downloads it, checks it and installs it.
+
+**First launch.** Builds are not code-signed, so the system warns once:
+
+- **Windows:** choose *More info → Run anyway*.
+- **macOS:** drag Janus to Applications and open it. If macOS blocks it, go to
+  *System Settings → Privacy & Security* and choose *Open Anyway*.
+- **Linux:** unpack, then run `./install.sh` (current user only, no root).
+
 ## Remote sync (computer ↔ computer)
 
-Run Janus on both computers. Each one can be a **host** (shares folders) and/or a
-**client** (connects to another).
+1. On computer A: **Host → Start hosting**, add folders (read-only or writable),
+   then **Generate pairing code**.
+2. On computer B: **Remote**, type the code, and click **Connect** next to
+   computer A. After the first time no code is needed.
+3. Pick a shared folder. It opens in the right panel and works like a local one:
+   Update, Mirror and Two-way, in both directions.
 
-1. On the computer you want to share **from**, click **Host → Start hosting**,
-   add one or more folders (each **read-only** or **writable**), and click
-   **Generate pairing code**.
-2. On the other computer, open the **right panel**, enter the host's
-   `address:port` and the **pairing code**, and click **Connect**.
-3. Pick a shared folder; its contents appear in the right panel. Compare and sync
-   exactly like a local folder.
+**How they find each other.** On the same network, automatically (mDNS). Over
+the internet, connect by address: use a VPN such as Tailscale or WireGuard, or
+forward UDP port 9777 on the host's router. Janus has no relay server and does not
+get through routers by itself. Details: [docs/REMOTE.md](docs/REMOTE.md).
 
-Security and efficiency are built in:
+**Security.** All traffic is encrypted (QUIC, TLS 1.3). Both computers prove their
+identity, pairing codes are single use and never sent over the network, nothing
+is shared by default, and the host checks every request.
 
-- **Mutual authentication** with a persistent per-device Ed25519 identity. The
-  QUIC/TLS channel is encrypted; peer identity is pinned at the application layer
-  (not via a public CA).
-- **Pairing** uses single-use, time-limited codes with rate-limiting and lockout.
-  Paired devices are remembered and can be **revoked** at any time.
-- **Nothing is shared by default.** The host chooses each shared folder and its
-  access level. Every request is permission-checked on the host, and **path
-  traversal, absolute paths and symlink/junction escapes are blocked**.
-- **Only differences cross the network.** Each side scans and hashes its own
-  disk; interrupted transfers **resume** and are **integrity-verified** (BLAKE3).
+## Good to know
 
-> **How do two remote computers find each other?** Three ways, in order of
-> convenience — see [docs/REMOTE.md](docs/REMOTE.md) for the full explanation:
-> 1. **Same network:** automatic discovery (mDNS/Bonjour) lists nearby Janus
->    devices, so you don't type an address at all.
-> 2. **Known address:** type the host's `IP:port` directly (e.g. a LAN IP, or a
->    public IP / port-forward / VPN address over the internet).
-> 3. **Roadmap:** QUIC hole-punching with relay fallback (iroh-style) for
->    internet peers behind NAT without manual port-forwarding.
-
-## Cross-platform correctness
-
-Janus handles the messy parts of real filesystems: Windows reserved names and
-illegal characters, long paths, case-insensitive collisions, and Unicode
-normalization differences (e.g. macOS NFD vs. NFC).
-
----
-
-## Downloads & first launch
-
-Prebuilt, **unsigned** binaries are produced by CI for each platform
-(see [Building](#building)). Because they are unsigned you'll see a one-time OS
-warning:
-
-### Windows (x64)
-1. Unzip and run `janus.exe`.
-2. SmartScreen may show *"Windows protected your PC."* Click **More info →
-   Run anyway**. (This appears only for unsigned apps.)
-
-### macOS (Apple Silicon)
-1. Unzip and move `Janus.app` to **Applications**.
-2. The first time, **right-click the app → Open → Open**, *or* run:
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/Janus.app
-   ```
-   This clears Gatekeeper's quarantine flag for the unsigned app.
-
-### Linux
-Run the `janus` binary directly. Requires the usual desktop GL/X11 (or Wayland)
-libraries; see [docs/BUILD.md](docs/BUILD.md) for the package list.
+- Symbolic links are skipped.
+- Names Windows does not allow (such as `CON` or `a:b.txt`) are reported and
+  skipped on every system.
+- Two names that differ only in upper/lower case are not detected as a clash.
+- Keep a backup of anything important before using any sync tool.
 
 ---
 
@@ -125,10 +106,7 @@ cargo build --release -p janus-gui    # produces target/release/janus
 cargo test  --workspace               # run the full test suite
 ```
 
-Full instructions, dependencies and CI details are in
-[docs/BUILD.md](docs/BUILD.md). The GitHub Actions workflow in
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the tests and builds
-Windows, macOS (Apple Silicon) and Linux artifacts on every push.
+Packaging and releases: [docs/BUILD.md](docs/BUILD.md).
 
 ---
 
@@ -153,9 +131,10 @@ janus/
 │  ├─ janus-remote   # identity, pairing, permissions, protocol, transport
 │  └─ janus-gui      # the egui/eframe desktop app (binary: `janus`)
 ├─ assets/           # icon sources (SVG) + build script
-├─ dist/             # generated icons (and CI build artifacts)
+├─ dist/             # generated icons
+├─ packaging/        # installers for Windows, macOS and Linux
 ├─ docs/             # manual, guides, screenshots
-└─ .github/workflows # CI: test + build Windows/macOS/Linux
+└─ ci/release.yml    # build workflow (see docs/BUILD.md)
 ```
 
 ---

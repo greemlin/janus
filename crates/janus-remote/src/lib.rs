@@ -1,4 +1,4 @@
-//! Janus / Janus remote sync layer.
+//! Janus remote sync layer.
 //!
 //! Provides secure peer-to-peer syncing between two machines running the same
 //! app. Design:
@@ -8,7 +8,8 @@
 //!   access and strict path-escape enforcement.
 //! * [`protocol`] — transport-agnostic wire messages + framing.
 //! * [`session`] — host request handler and client API, with mutual auth.
-//! * [`transport`] — concrete TCP and QUIC (quinn) transports.
+//! * [`transport`] — encrypted QUIC transport.
+//! * [`sync`] — runs a whole plan against a remote share, with reconnects.
 //! * [`discovery`] — mDNS LAN discovery.
 
 pub mod discovery;
@@ -17,6 +18,7 @@ pub mod pairing;
 pub mod permissions;
 pub mod protocol;
 pub mod session;
+pub mod sync;
 pub mod transport;
 
 use std::path::PathBuf;

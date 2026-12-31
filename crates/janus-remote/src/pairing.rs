@@ -4,8 +4,8 @@
 //! Flow:
 //! 1. Host calls [`PairingManager::start`] to generate a short code that is
 //!    shown to the user and read out to the other device.
-//! 2. Client connects and sends the code plus its device id.
-//! 3. Host verifies the code via [`PairingManager::try_pair`]; on success both
+//! 2. Client connects and both run SPAKE2 with the code; the code is never sent.
+//! 3. Host checks the proof and calls [`PairingManager::finish`]; on success both
 //!    sides record each other as trusted. The code is single-use and expires.
 //! Repeated wrong codes from the same peer are rate-limited.
 
@@ -144,40 +144,61 @@ impl PairingManager {
         self.active.lock().is_some()
     }
 
-    /// Attempt to pair with the given code. On success the code is consumed.
-    pub fn try_pair(&self, presented: &str) -> Result<(), PairError> {
-        // Lockout check.
-        if let Some(until) = *self.locked_until.lock() {
-            if Instant::now() < until {
-                return Err(PairError::RateLimited);
-            }
+    /// The current code, if pairing is possible right now.
+    pub fn current(&self) -> Result<String, PairError> {
+        if self.locked_until.lock().is_some_and(|t| Instant::now() < t) {
+            return Err(PairError::RateLimited);
         }
-
-        let normalized: String = presented.chars().filter(|c| c.is_ascii_digit()).collect();
-
         let mut active = self.active.lock();
         let ac = active.as_ref().ok_or(PairError::NoActiveCode)?;
         if ac.created.elapsed() > self.cfg.code_ttl {
             *active = None;
             return Err(PairError::Expired);
         }
-
-        if normalized == ac.code {
-            *active = None; // single-use
-            *self.attempts.lock() = 0;
-            Ok(())
-        } else {
-            let mut attempts = self.attempts.lock();
-            *attempts += 1;
-            if *attempts >= self.cfg.max_attempts {
-                *self.locked_until.lock() = Some(Instant::now() + self.cfg.lockout);
-                *attempts = 0;
-                *active = None;
-                return Err(PairError::RateLimited);
-            }
-            Err(PairError::Incorrect)
-        }
+        Ok(ac.code.clone())
     }
+
+    /// Record the outcome of an attempt made against `code`. A correct code is
+    /// used up; too many wrong ones cancel the code and lock pairing.
+    pub fn finish(&self, code: &str, correct: bool) -> Result<(), PairError> {
+        if self.current()? != code {
+            return Err(PairError::NoActiveCode);
+        }
+        let mut active = self.active.lock();
+        let mut attempts = self.attempts.lock();
+        if active.as_ref().map(|a| a.code.as_str()) != Some(code) {
+            return Err(PairError::NoActiveCode);
+        }
+        if correct {
+            *active = None;
+            *attempts = 0;
+            return Ok(());
+        }
+        *attempts += 1;
+        if *attempts >= self.cfg.max_attempts {
+            *self.locked_until.lock() = Some(Instant::now() + self.cfg.lockout);
+            *attempts = 0;
+            *active = None;
+            return Err(PairError::RateLimited);
+        }
+        Err(PairError::Incorrect)
+    }
+
+    /// Compare a typed code directly (local use and tests).
+    pub fn try_pair(&self, presented: &str) -> Result<(), PairError> {
+        let code = self.current()?;
+        self.finish(&code, normalize_code(presented) == code)
+    }
+}
+
+/// Keep only the digits, so `1234-5678` and `12345678` are the same code.
+pub fn normalize_code(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// Hosts this device has paired with (kept apart from who may access us).
+pub fn default_known_hosts_path() -> PathBuf {
+    super::config_dir().join("known_hosts.json")
 }
 
 /// Default location of the trust store.
