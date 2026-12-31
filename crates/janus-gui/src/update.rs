@@ -55,7 +55,45 @@ pub fn install(version: &str) -> Result<(), String> {
 
 #[cfg(not(target_os = "macos"))]
 fn swap(new: &std::path::Path) -> std::io::Result<()> {
-    self_replace::self_replace(new)
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let dir = exe.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
+    // Copy next to the program first, so the swap itself is only a rename.
+    let staged = dir.join(".janus-new");
+    let r = (|| {
+        std::fs::copy(new, &staged)?;
+        std::fs::File::options().write(true).open(&staged)?.sync_all()?;
+        std::fs::set_permissions(&staged, std::fs::metadata(&exe)?.permissions())?;
+        // Windows lets a running program be renamed, but not overwritten.
+        #[cfg(windows)]
+        {
+            let old = dir.join(OLD);
+            let _ = std::fs::remove_file(&old);
+            std::fs::rename(&exe, &old)?;
+            if let Err(e) = std::fs::rename(&staged, &exe) {
+                std::fs::rename(&old, &exe)?;
+                return Err(e);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        std::fs::rename(&staged, &exe)
+    })();
+    if r.is_err() { let _ = std::fs::remove_file(&staged); }
+    r
+}
+
+#[cfg(windows)]
+const OLD: &str = "janus.old.exe";
+
+/// Windows: remove the previous version left behind by an update.
+#[cfg(windows)]
+pub fn cleanup() {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(5)); // it may still be closing
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+            let _ = std::fs::remove_file(d.join(OLD));
+        }
+    });
 }
 
 /// macOS: replace the whole .app so its signature stays consistent.

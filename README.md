@@ -66,7 +66,11 @@ button. One click downloads it, checks it and installs it.
 
 **First launch.** Builds are not code-signed, so the system warns once:
 
-- **Windows:** choose *More info → Run anyway*.
+- **Windows:** SmartScreen may say *unknown publisher*, because Janus has no paid
+  signing certificate; *More info → Run anyway* continues. If your antivirus names a
+  **virus** or deletes the file, do not override it: compare the file with its `.sha256`
+  on the releases page and [open an issue](https://github.com/greemlin/janus/issues) with the
+  name it reports.
 - **Linux:** unpack, then run `./install.sh` (current user only, no root).
 
 ## Remote sync (computer ↔ computer)

@@ -2,6 +2,13 @@
 Unicode true
 !include MUI2.nsh
 Name "Janus"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "Janus"
+VIAddVersionKey "FileDescription" "Janus file sync installer"
+VIAddVersionKey "CompanyName" "greemlin"
+VIAddVersionKey "LegalCopyright" "greemlin, MIT license"
+VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "ProductVersion" "${VERSION}"
 OutFile "../target/release-assets/Janus-Setup-windows-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\Janus"
 RequestExecutionLevel user
@@ -29,6 +36,7 @@ Section
 SectionEnd
 Section Uninstall
   Delete "$INSTDIR\janus.exe"
+  Delete "$INSTDIR\janus.old.exe"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\Janus.lnk"

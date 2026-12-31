@@ -98,8 +98,9 @@ fn mtime_of(m: &std::fs::Metadata) -> (i64, u32) {
 async fn hash_prefix(f: &mut tokio::fs::File, len: u64) -> anyhow::Result<blake3::Hasher> {
     let mut h = blake3::Hasher::new();
     let mut left = len;
-    let mut buf = vec![0u8; CHUNK_SIZE];
     f.rewind().await?;
+    if len == 0 { return Ok(h); }
+    let mut buf = vec![0u8; CHUNK_SIZE];
     while left > 0 {
         let want = (buf.len() as u64).min(left) as usize;
         let n = f.read(&mut buf[..want]).await?;
@@ -142,7 +143,7 @@ async fn commit_partial(f: tokio::fs::File, partial: &Path, dest: &Path, ok: boo
             epoch - std::time::Duration::from_secs(mtime.0.unsigned_abs())
         };
         f.set_times(std::fs::FileTimes::new().set_modified(t))?;
-        f.sync_all()?;
+        janus_core::flush::file(&f)?;
         drop(f);
         janus_core::execute::replace(&partial, &dest)
     })
@@ -157,7 +158,7 @@ async fn stream_out<S: AsyncWrite + Unpin>(
 ) -> anyhow::Result<()> {
     let mut f = tokio::fs::File::open(path).await?;
     let mut h = hash_prefix(&mut f, offset).await?;
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; (size as usize).clamp(4096, CHUNK_SIZE)];
     let mut sent = offset;
     loop {
         let n = f.read(&mut buf).await?;

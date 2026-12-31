@@ -25,6 +25,8 @@ pub const SEPARATOR: Color32 = Color32::from_rgb(0x34, 0x54, 0x6A); // lines
 /// Apply the Janus theme to an egui context.
 pub fn apply(ctx: &egui::Context) {
     crate::fonts::install(ctx);
+    // Without this, a computer set to light mode would mix in the light theme.
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = Visuals::dark();
     visuals.dark_mode = true;
     visuals.override_text_color = Some(TEXT);

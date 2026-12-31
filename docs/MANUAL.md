@@ -21,6 +21,8 @@ Flow: `scan` both sides → `TreeSnapshot` → `compare::plan` → `SyncPlan` �
 - **compare.rs**: `plan` is the only entry point the app uses. It refuses Mirror and Two-way on
   incomplete scans. `resolve_conflict` applies the user's choice. `synced_base` builds the
   two-way memory.
+- **flush.rs**: gets files onto the disk before they replace old ones. On ext4, XFS, Btrfs and F2FS
+  small files share one flush; other disks, larger files and Windows flush every file alone.
 - **execute.rs**: folders, then files, then deletions. 8 workers for files under 64 MB, 2 above.
 - **progress.rs**: atomic counters, smoothed speed, pause and cancel.
 - **state.rs**: two-way memory, one JSON file per pair of folders.
@@ -52,7 +54,7 @@ never be mistaken for deletions. A folder is deleted only if all its contents ar
 - **protocol.rs**: length-prefixed bincode messages, 8 MB maximum, 256 KB file chunks.
 - **transport.rs**: QUIC through `quinn`, with keep-alive every 5 s.
 - **session.rs**: `serve_connection` (host) and `Client`.
-- **sync.rs**: `RemoteSession` (reconnects) and `execute_remote` (8 streams).
+- **sync.rs**: `RemoteSession` (reconnects) and `execute_remote` (up to 128 streams, 4 for files of 16 MB or more).
 - **limit.rs**: `Bucket` spaces chunks to a rate; all streams share it. Each side also announces its
   download limit (`GetFile.limit`, `PutReady.limit`) so the sender slows down at the source.
 - **discovery.rs**: mDNS announce and watch.

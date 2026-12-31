@@ -1,7 +1,7 @@
 # Quick start
 
 ## 1. Install
-- **Windows:** run `Janus-Setup-windows-x64.exe`. If Windows warns, choose *More info → Run anyway*.
+- **Windows:** run `Janus-Setup-windows-x64.exe`. If Windows says *unknown publisher*, choose *More info → Run anyway*. If your antivirus reports a virus, do not override it; see the README.
 - **Linux:** unpack `Janus-linux-x64.tar.gz` and run `./install.sh` (no root needed).
 - **macOS:** no ready-made download yet; see [BUILD.md](BUILD.md).
 

@@ -29,7 +29,6 @@ quinn = { version = "0.11", default-features = false }
 ureq = "2"
 sha2 = "0.10"
 semver = "1"
-self-replace = "1"
 mdns-sd = "0.11"
 if-addrs = "0.13"
 ttf-parser = "0.25"

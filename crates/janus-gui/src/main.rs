@@ -66,6 +66,9 @@ fn main() -> eframe::Result<()> {
         _ => {}
     }
 
+    #[cfg(windows)]
+    update::cleanup();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Janus")

@@ -14,6 +14,7 @@
 
 pub mod compare;
 pub mod execute;
+pub mod flush;
 pub mod hash;
 pub mod model;
 pub mod pathsafe;

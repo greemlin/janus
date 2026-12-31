@@ -1771,7 +1771,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "janus-bot"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -1782,12 +1782,13 @@ dependencies = [
 
 [[package]]
 name = "janus-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
  "crossbeam-channel",
  "filetime",
+ "libc",
  "parking_lot",
  "rayon",
  "serde",
@@ -1802,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "janus-gui"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "ar-reshaper",
@@ -1819,7 +1820,6 @@ dependencies = [
  "quinn",
  "rand 0.8.8",
  "rfd",
- "self-replace",
  "semver",
  "serde",
  "serde_json",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "janus-remote"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3392,17 +3392,6 @@ checksum = "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3"
 dependencies = [
  "core-foundation-sys",
  "libc",
-]
-
-[[package]]
-name = "self-replace"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
-dependencies = [
- "fastrand",
- "tempfile",
- "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -41,7 +41,7 @@ pub mod quic {
         t.stream_receive_window((16u32 << 20).into());
         t.receive_window((64u32 << 20).into());
         t.send_window(64 << 20);
-        t.max_concurrent_bidi_streams(32u32.into());
+        t.max_concurrent_bidi_streams(160u32.into());
         Arc::new(t)
     }
 

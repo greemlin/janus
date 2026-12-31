@@ -4,6 +4,7 @@
 cargo test -p janus-core -p janus-remote
 cargo build --release -p janus-gui      # target/release/janus
 cargo run --release -p janus-remote --example bench -- /empty/dir
+cargo run --release -p janus-remote --example soak -- /empty/dir 1200   # memory over time
 ```
 Rust 1.82 or newer. On Linux the app needs the usual X11 or Wayland and OpenGL libraries.
 

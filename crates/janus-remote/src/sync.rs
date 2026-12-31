@@ -14,7 +14,11 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const STREAMS: usize = 8;
+/// Files in flight. Small files wait for the disk together, so more of them
+/// at once is much faster; large ones already fill the connection.
+const STREAMS: usize = 128;
+const LARGE_AT_ONCE: usize = 4;
+const LARGE_FILE: u64 = 16 << 20;
 const RETRIES: u32 = 5;
 
 /// A connection to one paired computer. Reopens itself when the network drops
@@ -103,13 +107,17 @@ pub async fn execute_remote(
     let files = Arc::new(files);
     let next = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(parking_lot::Mutex::new(std::mem::take(&mut report)));
+    let large = Arc::new(tokio::sync::Semaphore::new(LARGE_AT_ONCE));
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..STREAMS.min(files.len()) {
         let (session, share, files, next, shared, control, progress, remote, root) = (
             session.clone(), share.clone(), files.clone(), next.clone(), shared.clone(), control.clone(), progress.clone(), remote.clone(), local_root.to_path_buf());
+        let large = large.clone();
         tasks.spawn(async move {
             let mut client: Option<Client<BiStream>> = None;
             while let Some(a) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                if !wait(&control).await { return; }
+                let _turn = if a.size >= LARGE_FILE { large.acquire().await.ok() } else { None };
                 if !wait(&control).await { return; }
                 progress.begin(&a.rel);
                 let mut attempt = 0;

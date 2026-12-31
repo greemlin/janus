@@ -30,7 +30,7 @@ on an open connection.
 
 ## Transfer
 - Each computer scans and hashes its own disk; only listings and differing files travel.
-- Up to 8 files move at once over one QUIC connection.
+- Up to 128 small files (4 of 16 MB or more) move at once over one QUIC connection.
 - A dropped connection is retried up to 5 times and must reach the same computer.
 - Partial files are kept as `.janus-*.janus-partial`, tied to one exact version of
   the file. The next run continues from there and verifies the whole file with BLAKE3.

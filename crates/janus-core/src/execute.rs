@@ -54,14 +54,54 @@ const LARGE_FILE: u64 = 64 * 1024 * 1024;
 const SMALL_WORKERS: usize = 8;
 const LARGE_WORKERS: usize = 2;
 
-/// Copy a single file safely: temp file on the destination volume, flushed to
-/// disk, then an atomic rename. Reports bytes as they are written.
-fn copy_file_atomic(src: &Path, dst: &Path, control: &RunControl, progress: &Progress) -> io::Result<u64> {
+/// Each worker writes this much before it waits for the disk.
+const BATCH_FILES: usize = 256;
+const BATCH_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A finished copy still under its temporary name.
+struct Staged<'a> {
+    action: &'a Action,
+    tmp: NamedTemp,
+    dst: PathBuf,
+    bytes: u64,
+}
+
+/// Wait for the disk once for the whole batch, then move each file into place.
+/// The old version of a file is replaced only after the new one is on disk.
+fn commit(batch: &mut Vec<Staged>, last: &mut Option<fs::File>, progress: &Progress, report: &parking_lot::Mutex<&mut ExecReport>) {
+    let Some(file) = last.take() else { return };
+    let flushed = crate::flush::barrier(&file).map_err(|e| e.to_string());
+    drop(file);
+    for s in batch.drain(..) {
+        let moved = flushed.clone().and_then(|()| {
+            replace(&s.tmp.path, &s.dst).map_err(|e| e.to_string())?;
+            s.tmp.close();
+            Ok(())
+        });
+        match moved {
+            Ok(()) => {
+                progress.inc_file();
+                let mut r = report.lock();
+                r.copied += 1;
+                r.bytes += s.bytes;
+            }
+            Err(e) => {
+                progress.sub_bytes(s.bytes);
+                progress.inc_error();
+                report.lock().errors.push(ExecError { rel: s.action.rel.clone(), message: format!("copy failed: {e}") });
+            }
+        }
+    }
+}
+
+/// Copy a single file to a temporary name on the destination volume. Reports
+/// bytes as they are written. [`commit`] makes it final.
+fn copy_to_temp(src: &Path, dst: &Path, control: &RunControl, progress: &Progress) -> io::Result<(NamedTemp, fs::File, u64)> {
     let dir = dst.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(dir)?;
     let mut reader = fs::File::open(src)?;
     let before = reader.metadata()?;
-    let mut tmp = tempfile_in(dir)?;
+    let (tmp, mut file) = tempfile_in(dir)?;
     let mut buf = vec![0u8; (before.len() as usize).clamp(4096, 1024 * 1024)];
     let mut total = 0u64;
     let result = (|| -> io::Result<()> {
@@ -76,7 +116,7 @@ fn copy_file_atomic(src: &Path, dst: &Path, control: &RunControl, progress: &Pro
             if n == 0 {
                 break;
             }
-            tmp.file.write_all(&buf[..n])?;
+            file.write_all(&buf[..n])?;
             total += n as u64;
             progress.add_bytes(n as u64);
         }
@@ -84,21 +124,15 @@ fn copy_file_atomic(src: &Path, dst: &Path, control: &RunControl, progress: &Pro
         if total != before.len() || after.len() != before.len() || after.modified().ok() != before.modified().ok() {
             return Err(io::Error::other("file changed while it was being copied; compare again"));
         }
-        tmp.file.set_times(fs::FileTimes::new().set_modified(before.modified()?))?;
-        tmp.file.sync_all()
+        file.set_times(fs::FileTimes::new().set_modified(before.modified()?))?;
+        crate::flush::stage(&file)
     })();
     if let Err(e) = result {
         progress.sub_bytes(total);
         return Err(e);
     }
     let _ = fs::set_permissions(&tmp.path, before.permissions());
-    let path = tmp.close();
-    if let Err(e) = replace(&path, dst) {
-        let _ = fs::remove_file(&path);
-        progress.sub_bytes(total);
-        return Err(e);
-    }
-    Ok(total)
+    Ok((tmp, file, total))
 }
 
 /// Atomically move `from` over `to`. `fs::rename` replaces existing files on
@@ -119,16 +153,14 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
 /// A minimal named temp file living next to the destination (no external crate
 /// needed at runtime; `tempfile` is only a dev-dependency).
 struct NamedTemp {
-    file: fs::File,
     path: PathBuf,
     persisted: bool,
 }
 
 impl NamedTemp {
-    /// Close the handle and hand the path over to the caller.
-    fn close(mut self) -> PathBuf {
+    /// The file has been moved into place; there is nothing left to remove.
+    fn close(mut self) {
         self.persisted = true;
-        self.path.clone()
     }
 }
 
@@ -140,7 +172,7 @@ impl Drop for NamedTemp {
     }
 }
 
-fn tempfile_in(dir: &Path) -> io::Result<NamedTemp> {
+fn tempfile_in(dir: &Path) -> io::Result<(NamedTemp, fs::File)> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -155,11 +187,7 @@ fn tempfile_in(dir: &Path) -> io::Result<NamedTemp> {
         .write(true)
         .create_new(true)
         .open(&path)?;
-    Ok(NamedTemp {
-        file,
-        path,
-        persisted: false,
-    })
+    Ok((NamedTemp { path, persisted: false }, file))
 }
 
 /// Execute a plan. `left_root` and `right_root` are the two panel roots.
@@ -217,32 +245,45 @@ pub fn execute(
         let next = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers.min(batch.len()) {
-                scope.spawn(|| loop {
-                    if !control.wait_if_paused() {
-                        return;
-                    }
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(a) = batch.get(i) else { return };
-                    progress.begin(&a.rel);
-                    let (src_root, dst_root) = roots_for(a.direction, left_root, right_root);
-                    let res = safe_join(src_root, &a.rel)
-                        .and_then(|s| safe_join(dst_root, &a.rel).map(|d| (s, d)))
-                        .map_err(|e| format!("unsafe path: {e}"))
-                        .and_then(|(s, d)| copy_file_atomic(&s, &d, &control, &progress).map_err(|e| format!("copy failed: {e}")));
-                    progress.end(&a.rel);
-                    match res {
-                        Ok(n) => {
-                            progress.inc_file();
-                            let mut r = shared.lock();
-                            r.copied += 1;
-                            r.bytes += n;
+                scope.spawn(|| {
+                    let mut staged: Vec<Staged> = Vec::new();
+                    let mut last = None; // newest staged file, kept open for the barrier
+                    let mut waiting = 0u64;
+                    loop {
+                        // Leave nothing half done while paused or after Cancel.
+                        if control.is_paused() || control.is_cancelled() || staged.len() >= BATCH_FILES || waiting >= BATCH_BYTES {
+                            commit(&mut staged, &mut last, &progress, &shared);
+                            waiting = 0;
                         }
-                        Err(_) if control.is_cancelled() => return,
-                        Err(message) => {
-                            progress.inc_error();
-                            shared.lock().errors.push(ExecError { rel: a.rel.clone(), message });
+                        if !control.wait_if_paused() { break; }
+                        let Some(a) = batch.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                        progress.begin(&a.rel);
+                        let (src_root, dst_root) = roots_for(a.direction, left_root, right_root);
+                        let res = safe_join(src_root, &a.rel)
+                            .and_then(|s| safe_join(dst_root, &a.rel).map(|d| (s, d)))
+                            .map_err(|e| format!("unsafe path: {e}"))
+                            .and_then(|(s, d)| copy_to_temp(&s, &d, &control, &progress).map(|t| (t, d)).map_err(|e| format!("copy failed: {e}")));
+                        progress.end(&a.rel);
+                        match res {
+                            Ok(((tmp, file, bytes), dst)) => {
+                                // A disk mounted inside the folder needs a barrier of its own.
+                                if last.as_ref().is_some_and(|l| !crate::flush::same_volume(l, &file)) {
+                                    commit(&mut staged, &mut last, &progress, &shared);
+                                    waiting = 0;
+                                }
+                                // The barrier needs a file that is still waiting for it.
+                                if last.is_none() || bytes < crate::flush::SMALL { last = Some(file); }
+                                waiting += bytes;
+                                staged.push(Staged { action: a, tmp, dst, bytes });
+                            }
+                            Err(_) if control.is_cancelled() => break,
+                            Err(message) => {
+                                progress.inc_error();
+                                shared.lock().errors.push(ExecError { rel: a.rel.clone(), message });
+                            }
                         }
                     }
+                    commit(&mut staged, &mut last, &progress, &shared);
                 });
             }
         });
@@ -359,5 +400,28 @@ mod tests {
         let meta = fs::metadata(dst.path().join("a.txt")).unwrap();
         let got = filetime::FileTime::from_last_modification_time(&meta);
         assert_eq!(got.unix_seconds(), 1_600_000_000);
+    }
+
+    #[test]
+    fn batches_are_complete_and_leave_no_temporary_files() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        for i in 0..3000 {
+            fs::write(src.path().join(i.to_string()), format!("new {i}")).unwrap();
+            if i % 3 == 0 { fs::write(dst.path().join(i.to_string()), "old version").unwrap(); }
+        }
+        // One file cannot be replaced: a folder of that name is in the way.
+        fs::create_dir_all(dst.path().join("sub")).unwrap();
+        let (s, d) = (rescan(src.path()), rescan(dst.path()));
+        let plan = plan_one_way(&s, &d, Direction::LeftToRight, SyncMode::OneWayUpdate, &CompareOptions { exact_content: true, ..Default::default() });
+        let n = plan.executable().count() as u64;
+        fs::remove_file(dst.path().join("0")).unwrap();
+        fs::create_dir_all(dst.path().join("0/in-the-way")).unwrap();
+        let r = execute(&plan, src.path(), dst.path(), RunControl::new(), Progress::new(1, 1));
+        assert_eq!((r.copied, r.errors.len()), (n - 1, 1));
+        for i in 1..3000 {
+            if plan.executable().any(|a| a.rel == i.to_string()) { assert_eq!(fs::read_to_string(dst.path().join(i.to_string())).unwrap(), format!("new {i}")); }
+        }
+        assert!(!fs::read_dir(dst.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".janus-tmp")));
     }
 }
