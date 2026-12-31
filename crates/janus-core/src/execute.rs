@@ -48,52 +48,72 @@ fn roots_for<'a>(
     }
 }
 
-/// Copy a single file safely: temp file on destination volume + atomic rename,
-/// preserving the source modified time.
-#[allow(deprecated)]
-fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<u64> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Temp file in the destination directory so the final rename is same-volume
-    // and therefore atomic.
+/// Files at or above this size are copied by fewer workers, so big sequential
+/// transfers do not fight each other for the disk.
+const LARGE_FILE: u64 = 64 * 1024 * 1024;
+const SMALL_WORKERS: usize = 8;
+const LARGE_WORKERS: usize = 2;
+
+/// Copy a single file safely: temp file on the destination volume, flushed to
+/// disk, then an atomic rename. Reports bytes as they are written.
+fn copy_file_atomic(src: &Path, dst: &Path, control: &RunControl, progress: &Progress) -> io::Result<u64> {
     let dir = dst.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile_in(dir)?;
+    fs::create_dir_all(dir)?;
     let mut reader = fs::File::open(src)?;
-    let mut buf = vec![0u8; 1024 * 1024];
+    let before = reader.metadata()?;
+    let mut tmp = tempfile_in(dir)?;
+    let mut buf = vec![0u8; (before.len() as usize).clamp(4096, 1024 * 1024)];
     let mut total = 0u64;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let result = (|| -> io::Result<()> {
+        loop {
+            if !control.wait_if_paused() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let n = match reader.read(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => r?,
+            };
+            if n == 0 {
+                break;
+            }
+            tmp.file.write_all(&buf[..n])?;
+            total += n as u64;
+            progress.add_bytes(n as u64);
         }
-        tmp.file.write_all(&buf[..n])?;
-        total += n as u64;
+        let after = fs::metadata(src)?;
+        if total != before.len() || after.len() != before.len() || after.modified().ok() != before.modified().ok() {
+            return Err(io::Error::other("file changed while it was being copied; compare again"));
+        }
+        tmp.file.set_times(fs::FileTimes::new().set_modified(before.modified()?))?;
+        tmp.file.sync_all()
+    })();
+    if let Err(e) = result {
+        progress.sub_bytes(total);
+        return Err(e);
     }
-    tmp.file.flush()?;
-    tmp.file.sync_all()?;
-    drop(reader);
-
-    // Preserve mtime from source.
-    let src_meta = fs::metadata(src)?;
-    let mtime = filetime::FileTime::from_last_modification_time(&src_meta);
-
-    // Close the handle before rename/replace on Windows semantics.
-    let tmp_path = tmp.path.clone();
-    tmp.persist();
-    filetime::set_file_mtime(&tmp_path, mtime).ok();
-
-    // Atomic replace. fs::rename replaces on Unix; on Windows it fails if the
-    // destination exists, so remove-then-rename as a fallback.
-    match fs::rename(&tmp_path, dst) {
-        Ok(()) => {}
-        Err(_) => {
-            // best-effort replace
-            let _ = fs::remove_file(dst);
-            fs::rename(&tmp_path, dst)?;
-        }
+    let _ = fs::set_permissions(&tmp.path, before.permissions());
+    let path = tmp.close();
+    if let Err(e) = replace(&path, dst) {
+        let _ = fs::remove_file(&path);
+        progress.sub_bytes(total);
+        return Err(e);
     }
     Ok(total)
+}
+
+/// Atomically move `from` over `to`. `fs::rename` replaces existing files on
+/// every supported OS; the old file is never removed first, so a failure keeps it.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if let Ok(m) = fs::metadata(to) {
+        let mut p = m.permissions();
+        if p.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            let _ = fs::set_permissions(to, p);
+        }
+    }
+    fs::rename(from, to)
 }
 
 /// A minimal named temp file living next to the destination (no external crate
@@ -105,8 +125,10 @@ struct NamedTemp {
 }
 
 impl NamedTemp {
-    fn persist(&mut self) {
+    /// Close the handle and hand the path over to the caller.
+    fn close(mut self) -> PathBuf {
         self.persisted = true;
+        self.path.clone()
     }
 }
 
@@ -125,7 +147,9 @@ fn tempfile_in(dir: &Path) -> io::Result<NamedTemp> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let name = format!(".janus-tmp-{pid}-{nanos}");
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!(".janus-tmp-{pid}-{nanos}-{seq}");
     let path = dir.join(name);
     let file = fs::OpenOptions::new()
         .write(true)
@@ -171,7 +195,10 @@ pub fn execute(
         let (_src, dst_root) = roots_for(a.direction, left_root, right_root);
         match safe_join(dst_root, &a.rel) {
             Ok(dst) => match fs::create_dir_all(&dst) {
-                Ok(()) => report.dirs_created += 1,
+                Ok(()) => {
+                    report.dirs_created += 1;
+                    progress.inc_file();
+                }
                 Err(e) => {
                     report.errors.push(ExecError { rel: a.rel.clone(), message: format!("create dir: {e}") });
                     progress.inc_error();
@@ -184,41 +211,54 @@ pub fn execute(
         }
     }
 
-    for a in files {
-        if !control.wait_if_paused() {
-            report.cancelled = true;
-            return report;
-        }
-        progress.set_current(&a.rel);
-        let (src_root, dst_root) = roots_for(a.direction, left_root, right_root);
-        let src = match safe_join(src_root, &a.rel) {
-            Ok(p) => p,
-            Err(e) => {
-                report.errors.push(ExecError { rel: a.rel.clone(), message: format!("unsafe source path: {e}") });
-                progress.inc_error();
-                continue;
+    let (large, small): (Vec<&Action>, Vec<&Action>) = files.into_iter().partition(|a| a.size >= LARGE_FILE);
+    let shared = parking_lot::Mutex::new(&mut report);
+    for (batch, workers) in [(small, SMALL_WORKERS), (large, LARGE_WORKERS)] {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers.min(batch.len()) {
+                scope.spawn(|| loop {
+                    if !control.wait_if_paused() {
+                        return;
+                    }
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(a) = batch.get(i) else { return };
+                    progress.begin(&a.rel);
+                    let (src_root, dst_root) = roots_for(a.direction, left_root, right_root);
+                    let res = safe_join(src_root, &a.rel)
+                        .and_then(|s| safe_join(dst_root, &a.rel).map(|d| (s, d)))
+                        .map_err(|e| format!("unsafe path: {e}"))
+                        .and_then(|(s, d)| copy_file_atomic(&s, &d, &control, &progress).map_err(|e| format!("copy failed: {e}")));
+                    progress.end(&a.rel);
+                    match res {
+                        Ok(n) => {
+                            progress.inc_file();
+                            let mut r = shared.lock();
+                            r.copied += 1;
+                            r.bytes += n;
+                        }
+                        Err(_) if control.is_cancelled() => return,
+                        Err(message) => {
+                            progress.inc_error();
+                            shared.lock().errors.push(ExecError { rel: a.rel.clone(), message });
+                        }
+                    }
+                });
             }
-        };
-        let dst = match safe_join(dst_root, &a.rel) {
-            Ok(p) => p,
-            Err(e) => {
-                report.errors.push(ExecError { rel: a.rel.clone(), message: format!("unsafe dest path: {e}") });
-                progress.inc_error();
-                continue;
-            }
-        };
-        match copy_file_atomic(&src, &dst) {
-            Ok(n) => {
-                report.copied += 1;
-                report.bytes += n;
-                progress.add_bytes(n);
-                progress.inc_file();
-            }
-            Err(e) => {
-                report.errors.push(ExecError { rel: a.rel.clone(), message: format!("copy failed: {e}") });
-                progress.inc_error();
-            }
-        }
+        });
+    }
+    drop(shared);
+    if control.is_cancelled() {
+        report.cancelled = true;
+        return report;
+    }
+    // If any copy failed, keep the extras: deleting is only safe after a clean copy.
+    if !report.errors.is_empty() && !deletes.is_empty() {
+        report.errors.push(ExecError {
+            rel: String::new(),
+            message: format!("{} deletion(s) skipped because some files could not be copied", deletes.len()),
+        });
+        return report;
     }
 
     // Deletes last: files before directories (deepest dirs already sorted by planner).
@@ -240,7 +280,10 @@ pub fn execute(
             continue;
         }
         match trash::delete(&target) {
-            Ok(()) => report.deleted += 1,
+            Ok(()) => {
+                report.deleted += 1;
+                progress.inc_file();
+            }
             Err(e) => {
                 report.errors.push(ExecError { rel: a.rel.clone(), message: format!("trash failed: {e}") });
                 progress.inc_error();

@@ -28,7 +28,7 @@ pub struct ScanError {
 pub struct ScanResult {
     pub snapshot: TreeSnapshot,
     pub errors: Vec<ScanError>,
-    /// True if the scan completed without a fatal, root-level failure.
+    /// True only if every entry under the root could be read.
     /// When false the snapshot MUST NOT be used to infer deletions (mirror mode),
     /// because a disconnected/unreadable source could otherwise look "empty".
     pub complete: bool,
@@ -57,6 +57,11 @@ fn to_unix(mtime: std::time::SystemTime) -> (i64, u32) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
         Err(e) => (-(e.duration().as_secs() as i64), 0),
     }
+}
+
+/// True for temporary and partial files that Janus itself creates.
+pub fn is_janus_temp(name: &str) -> bool {
+    name.starts_with(".janus-tmp-") || (name.starts_with(".janus-") && name.ends_with(".janus-partial"))
 }
 
 /// Scan `root` and return a snapshot. The `cancel` flag can abort a long scan.
@@ -121,6 +126,10 @@ pub fn scan(root: &Path, opts: ScanOptions, cancel: Arc<AtomicBool>) -> ScanResu
             Ok(r) => normalize_rel(&r.to_string_lossy()),
             Err(_) => continue,
         };
+        // Janus' own in-flight files are never part of a sync.
+        if is_janus_temp(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         if !opts.include_hidden
             && rel.split('/').any(|c| c.starts_with('.'))
         {
@@ -174,10 +183,12 @@ pub fn scan(root: &Path, opts: ScanOptions, cancel: Arc<AtomicBool>) -> ScanResu
     }
 
     let errors = Arc::try_unwrap(errors).map(|m| m.into_inner()).unwrap_or_default();
+    // An unreadable subfolder must never look like "the files were deleted".
+    let complete = errors.is_empty();
     ScanResult {
         snapshot,
         errors,
-        complete: true,
+        complete,
     }
 }
 

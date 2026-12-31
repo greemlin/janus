@@ -53,6 +53,8 @@ pub struct Progress {
     start: Instant,
     /// Rolling record of the file(s) currently being processed.
     current: Mutex<Vec<String>>,
+    /// Smoothed live speed: (last sample time, bytes at that time, bytes/s).
+    speed: Mutex<(Instant, u64, f64)>,
 }
 
 impl Progress {
@@ -65,6 +67,7 @@ impl Progress {
             errors: AtomicU64::new(0),
             start: Instant::now(),
             current: Mutex::new(Vec::new()),
+            speed: Mutex::new((Instant::now(), 0, 0.0)),
         })
     }
 
@@ -77,22 +80,38 @@ impl Progress {
     pub fn inc_error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
-    pub fn set_current(&self, name: &str) {
+    /// Take back bytes of a failed file so totals stay truthful.
+    pub fn sub_bytes(&self, n: u64) {
+        self.done_bytes.fetch_sub(n, Ordering::Relaxed);
+    }
+    pub fn begin(&self, name: &str) {
+        self.current.lock().push(name.to_string());
+    }
+    pub fn end(&self, name: &str) {
         let mut c = self.current.lock();
-        c.clear();
-        c.push(name.to_string());
+        if let Some(i) = c.iter().position(|n| n == name) {
+            c.swap_remove(i);
+        }
     }
     pub fn current(&self) -> Vec<String> {
         self.current.lock().clone()
     }
 
-    /// Bytes per second since start.
+    /// Live bytes per second, smoothed over the last couple of seconds.
     pub fn throughput_bps(&self) -> f64 {
-        let secs = self.start.elapsed().as_secs_f64().max(1e-6);
-        self.done_bytes.load(Ordering::Relaxed) as f64 / secs
+        let done = self.done_bytes.load(Ordering::Relaxed);
+        let mut s = self.speed.lock();
+        let dt = s.0.elapsed().as_secs_f64();
+        if dt >= 0.25 {
+            let now = done.saturating_sub(s.1) as f64 / dt;
+            s.2 = if s.2 == 0.0 { now } else { s.2 * 0.7 + now * 0.3 };
+            s.0 = Instant::now();
+            s.1 = done;
+        }
+        s.2
     }
 
-    /// Estimated seconds remaining based on current average throughput.
+    /// Estimated seconds remaining based on the live speed.
     pub fn eta_secs(&self) -> Option<f64> {
         let bps = self.throughput_bps();
         if bps < 1.0 {

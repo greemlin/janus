@@ -25,6 +25,70 @@ pub fn files_differ(a: &FileEntry, b: &FileEntry, opts: &CompareOptions) -> bool
     false
 }
 
+/// Safe entry point used by the app: refuses to plan when a scan was incomplete
+/// in a way that could cause data loss.
+pub fn plan(
+    left: (&TreeSnapshot, bool),
+    right: (&TreeSnapshot, bool),
+    mode: SyncMode,
+    direction: Direction,
+    prev: Option<&TreeSnapshot>,
+    opts: &CompareOptions,
+) -> Result<SyncPlan, String> {
+    for (name, (snap, complete)) in [("left", left), ("right", right)] {
+        if !complete && (mode != SyncMode::OneWayUpdate || snap.entries.is_empty()) {
+            return Err(format!(
+                "The {name} side could not be read completely, so nothing was planned. \
+                 Fix the access problem and compare again (Update mode still works with partly readable folders)."
+            ));
+        }
+    }
+    Ok(match mode {
+        SyncMode::TwoWay => plan_two_way(left.0, right.0, prev, opts),
+        m => match direction {
+            Direction::LeftToRight => plan_one_way(left.0, right.0, direction, m, opts),
+            Direction::RightToLeft => plan_one_way(right.0, left.0, direction, m, opts),
+        },
+    })
+}
+
+/// Resolve one conflict by making the `direction` source side win.
+/// Returns false when it cannot be resolved automatically (file vs folder).
+pub fn resolve_conflict(plan: &mut SyncPlan, index: usize, direction: Direction, left: &TreeSnapshot, right: &TreeSnapshot) -> bool {
+    let Some(a) = plan.actions.get_mut(index) else { return false };
+    if a.kind != ActionKind::Conflict { return false }
+    let (src, dst) = match direction {
+        Direction::LeftToRight => (left.entries.get(&a.rel), right.entries.get(&a.rel)),
+        Direction::RightToLeft => (right.entries.get(&a.rel), left.entries.get(&a.rel)),
+    };
+    let (kind, size) = match (src, dst) {
+        (Some(s), Some(d)) if !s.is_dir && !d.is_dir => (ActionKind::Overwrite, s.size),
+        (Some(s), None) if !s.is_dir => (ActionKind::CopyNew, s.size),
+        (None, Some(d)) if !d.is_dir => (ActionKind::Delete, d.size),
+        _ => return false,
+    };
+    a.kind = kind;
+    a.size = size;
+    a.direction = direction;
+    a.detail = "conflict resolved by you".into();
+    true
+}
+
+/// The state two-way mode remembers: only entries that are present and
+/// identical on both sides. Anything that failed or is still in conflict is left
+/// out, so a later run can never mistake it for a deletion.
+pub fn synced_base(left: &TreeSnapshot, right: &TreeSnapshot, opts: &CompareOptions) -> TreeSnapshot {
+    let mut base = TreeSnapshot::new(left.root.clone());
+    for (rel, l) in &left.entries {
+        if let Some(r) = right.entries.get(rel) {
+            if l.is_dir == r.is_dir && (l.is_dir || !files_differ(l, r, opts)) {
+                base.entries.insert(rel.clone(), l.clone());
+            }
+        }
+    }
+    base
+}
+
 /// Build a plan for one-way update (never deletes) or mirror (deletes extras).
 ///
 /// `src` is the source snapshot, `dst` the destination snapshot. `direction`
@@ -65,19 +129,11 @@ pub fn plan_one_way(
                 }
             }
             Some(d) => {
-                if s.is_dir {
-                    // directory exists on both sides -> nothing to do
-                    continue;
+                if s.is_dir && d.is_dir {
+                    continue; // directory exists on both sides -> nothing to do
                 }
-                if d.is_dir {
-                    // type conflict: source file, destination dir. Report as conflict-ish overwrite.
-                    actions.push(Action {
-                        rel: rel.clone(),
-                        kind: ActionKind::Overwrite,
-                        direction,
-                        size: s.size,
-                        detail: "destination is a directory; will be replaced by file".into(),
-                    });
+                if s.is_dir || d.is_dir {
+                    actions.push(conflict(rel, "file on one side, folder on the other"));
                 } else if files_differ(s, d, opts) {
                     let detail = if s.size != d.size {
                         format!("size {} -> {}", d.size, s.size)
@@ -196,6 +252,8 @@ pub fn plan_two_way(
                     // Two-way propagates deletion by removing from left (to Trash).
                     if l.is_dir {
                         actions.push(delete_dir(rel, Direction::RightToLeft));
+                    } else if p.is_some_and(|p| files_differ(l, p, opts)) {
+                        actions.push(conflict(rel, "changed on the left, deleted on the right"));
                     } else {
                         actions.push(delete_file(rel, l.size, Direction::RightToLeft));
                     }
@@ -212,6 +270,8 @@ pub fn plan_two_way(
                 if p.is_some() {
                     if r.is_dir {
                         actions.push(delete_dir(rel, Direction::LeftToRight));
+                    } else if p.is_some_and(|p| files_differ(r, p, opts)) {
+                        actions.push(conflict(rel, "changed on the right, deleted on the left"));
                     } else {
                         actions.push(delete_file(rel, r.size, Direction::LeftToRight));
                     }
@@ -224,6 +284,24 @@ pub fn plan_two_way(
             (None, None) => unreachable!(),
         }
     }
+
+    // A folder may only be deleted when everything still inside it is being
+    // deleted too; otherwise new or changed files in it would be lost.
+    let keep: BTreeSet<String> = actions
+        .iter()
+        .filter(|a| !matches!(a.kind, ActionKind::Delete | ActionKind::DeleteDir))
+        .flat_map(|a| a.rel.match_indices('/').map(|(i, _)| a.rel[..i].to_string()).collect::<Vec<_>>())
+        .collect();
+    for a in actions.iter_mut().filter(|a| a.kind == ActionKind::DeleteDir) {
+        if keep.contains(&a.rel) {
+            *a = create_dir(&a.rel, a.direction.flipped());
+        }
+    }
+    // Deepest folders last-in, first-deleted.
+    let (mut del, mut rest): (Vec<_>, Vec<_>) = actions.into_iter().partition(|a| a.kind == ActionKind::DeleteDir);
+    del.sort_by(|a, b| b.rel.len().cmp(&a.rel.len()));
+    rest.extend(del);
+    let actions = rest;
 
     SyncPlan {
         mode: SyncMode::TwoWay,
@@ -313,6 +391,54 @@ mod tests {
         assert_eq!(plan.count(ActionKind::Overwrite), 1);
         let a = plan.actions.iter().find(|a| a.kind == ActionKind::Overwrite).unwrap();
         assert_eq!(a.direction, Direction::LeftToRight);
+    }
+
+    fn dir(rel: &str) -> FileEntry {
+        FileEntry { rel: rel.into(), size: 0, mtime: 0, mtime_nanos: 0, is_dir: true, is_symlink: false, hash: None }
+    }
+
+    #[test]
+    fn incomplete_scan_never_plans_deletes() {
+        let l = snap("/l", vec![file("a", 1, 1)]);
+        let r = snap("/r", vec![file("a", 1, 1), file("b", 1, 1)]);
+        let o = CompareOptions::default();
+        for m in [SyncMode::Mirror, SyncMode::TwoWay] {
+            assert!(plan((&l, false), (&r, true), m, Direction::LeftToRight, None, &o).is_err());
+        }
+        assert!(plan((&l, false), (&r, true), SyncMode::OneWayUpdate, Direction::LeftToRight, None, &o).is_ok());
+    }
+
+    #[test]
+    fn delete_versus_change_is_a_conflict() {
+        let prev = snap("/p", vec![file("f", 10, 100)]);
+        let left = snap("/l", vec![file("f", 11, 200)]);
+        let right = snap("/r", vec![]);
+        let mut p = plan_two_way(&left, &right, Some(&prev), &CompareOptions::default());
+        assert_eq!(p.count(ActionKind::Conflict), 1);
+        assert_eq!(p.count(ActionKind::Delete), 0);
+        assert!(resolve_conflict(&mut p, 0, Direction::RightToLeft, &left, &right));
+        assert_eq!(p.actions[0].kind, ActionKind::Delete);
+    }
+
+    #[test]
+    fn deleted_folder_keeps_new_files() {
+        let prev = snap("/p", vec![dir("d"), file("d/old", 1, 1)]);
+        let left = snap("/l", vec![]);
+        let right = snap("/r", vec![dir("d"), file("d/old", 1, 1), file("d/new", 2, 2)]);
+        let p = plan_two_way(&left, &right, Some(&prev), &CompareOptions::default());
+        assert_eq!(p.count(ActionKind::DeleteDir), 0);
+        assert_eq!(p.count(ActionKind::Delete), 1);
+        assert_eq!(p.count(ActionKind::CopyNew), 1);
+    }
+
+    #[test]
+    fn failed_copy_is_not_remembered_as_synced() {
+        let left = snap("/l", vec![file("ok", 1, 1), file("failed", 1, 1)]);
+        let right = snap("/r", vec![file("ok", 1, 1)]);
+        let base = synced_base(&left, &right, &CompareOptions::default());
+        let p = plan_two_way(&left, &right, Some(&base), &CompareOptions::default());
+        assert_eq!(p.count(ActionKind::Delete), 0);
+        assert_eq!(p.count(ActionKind::CopyNew), 1);
     }
 
     #[test]
