@@ -25,6 +25,19 @@ fn load_icon() -> egui::IconData {
     }
 }
 
+/// Allow forcing a specific initial window size for screenshots/testing via
+/// JANUS_WIN_SIZE="WxH" (logical points). Falls back to the given default.
+fn screenshot_or(default: [f32; 2]) -> [f32; 2] {
+    if let Ok(s) = std::env::var("JANUS_WIN_SIZE") {
+        if let Some((w, h)) = s.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.trim().parse(), h.trim().parse()) {
+                return [w, h];
+            }
+        }
+    }
+    default
+}
+
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -34,8 +47,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Janus")
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([900.0, 560.0])
+            .with_inner_size(screenshot_or([1160.0, 740.0]))
+            .with_min_inner_size([560.0, 420.0])
             .with_icon(std::sync::Arc::new(load_icon())),
         ..Default::default()
     };

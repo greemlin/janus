@@ -27,7 +27,7 @@ fn state_key(left: &Path, right: &Path) -> String {
 /// Directory where state files live (per-user config dir, created on demand).
 pub fn state_dir() -> PathBuf {
     let base = dirs_config();
-    let dir = base.join("janus").join("state");
+    let dir = base.join("Janus").join("state");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

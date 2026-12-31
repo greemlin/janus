@@ -154,6 +154,15 @@ pub struct JanusApp {
 impl JanusApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
+        // Optional manual UI scale override (useful on unusual DPI setups):
+        // set JANUS_UI_SCALE=1.0 to pin logical points to physical pixels.
+        if let Ok(s) = std::env::var("JANUS_UI_SCALE") {
+            if let Ok(v) = s.parse::<f32>() {
+                if v > 0.2 && v < 4.0 {
+                    cc.egui_ctx.set_pixels_per_point(v);
+                }
+            }
+        }
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let (tx, rx) = crossbeam_channel::unbounded();
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -165,14 +174,28 @@ impl JanusApp {
             .unwrap_or_else(|_| Identity::generate());
         let device_name = hostname();
 
+        // Optionally preload panels from the environment (handy for demos/tests).
+        let mut left = PanelState::new();
+        let mut right = PanelState::new();
+        if let Ok(p) = std::env::var("JANUS_LEFT") {
+            let path = PathBuf::from(&p);
+            left.source = PanelSource::Local(path.clone());
+            worker::start_scan(tx.clone(), Side::Left, path, false);
+        }
+        if let Ok(p) = std::env::var("JANUS_RIGHT") {
+            let path = PathBuf::from(&p);
+            right.source = PanelSource::Local(path.clone());
+            worker::start_scan(tx.clone(), Side::Right, path, false);
+        }
+
         Self {
             rt,
             identity,
             device_name,
             tx,
             rx,
-            left: PanelState::new(),
-            right: PanelState::new(),
+            left,
+            right,
             mode: SyncMode::OneWayUpdate,
             direction: Direction::LeftToRight,
             exact_content: false,
