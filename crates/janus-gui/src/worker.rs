@@ -74,6 +74,11 @@ async fn scan_and_report(tx: &Tx, side: Side, src: &Source, hash: bool) -> Optio
     match read_side(src, hash).await {
         Ok((s, complete, note)) => {
             let snapshot = Arc::new(s);
+            let (ctx, names, place) = (tx.1.clone(), snapshot.clone(), match src {
+                Source::Local(p) => p.display().to_string(),
+                Source::Remote { session, share, .. } => format!("{} {share}", session.server_name),
+            });
+            tokio::task::spawn_blocking(move || crate::fonts::ensure(&ctx, names.entries.keys().map(String::as_str).chain([place.as_str()])));
             tx.send(Event::Scanned { side, snapshot: snapshot.clone(), complete, note });
             Some((snapshot, complete))
         }

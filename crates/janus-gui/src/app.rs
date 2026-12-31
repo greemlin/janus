@@ -1,5 +1,6 @@
 //! The Janus application: dual-panel UI, preview, live status and remote panel.
 
+use crate::fonts::display;
 use crate::theme;
 use crate::util::{human_bytes, human_duration, human_throughput};
 use crate::worker::{self, Event, Side, Source, Tx};
@@ -195,7 +196,20 @@ impl JanusApp {
         let wake = cc.egui_ctx.clone();
         let browser = janus_remote::discovery::watch(peers.clone(), move || wake.request_repaint()).ok();
         let utx = tx.clone();
-        std::thread::spawn(move || utx.send(Event::Update(crate::update::check())));
+        // Janus may stay open for days: keep looking for updates and address changes.
+        std::thread::spawn(move || loop {
+            utx.send(Event::Update(crate::update::check()));
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+        });
+        let itx = tx.clone();
+        std::thread::spawn(move || {
+            let mut last = crate::net::local_ips();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                let now = crate::net::local_ips();
+                if now != last { find_addresses(itx.clone()); last = now; }
+            }
+        });
         find_addresses(tx.clone());
         let limit_mb = load_limits();
         let limits = Arc::new(Limits::default());
@@ -278,6 +292,15 @@ impl JanusApp {
 
     fn panel(&mut self, side: Side) -> &mut PanelState {
         match side { Side::Left => &mut self.left, Side::Right => &mut self.right }
+    }
+
+    /// What the user calls this side: never "left" or "right".
+    fn side_name(&self, side: Side) -> String {
+        match (side, &self.right.source) {
+            (Side::Left, _) => "This computer".into(),
+            (_, Some(Source::Remote { session, .. })) => session.server_name.clone(),
+            _ => "Second folder".into(),
+        }
     }
 
     fn busy(&self) -> bool {
@@ -418,13 +441,13 @@ impl JanusApp {
                     p.scanning = false;
                     p.note = if complete { String::new() } else { note.clone() };
                     p.set(snapshot);
-                    if !complete { self.log(format!("{side:?}: {note}")); }
+                    if !complete { self.log(format!("{}: {note}", self.side_name(side))); }
                 }
                 Event::ScanFailed(side, e) => {
                     let p = self.panel(side);
                     p.scanning = false;
                     p.note = e.clone();
-                    self.log(format!("{side:?}: {e}"));
+                    self.log(format!("{}: {e}", self.side_name(side)));
                 }
                 Event::Planned(plan) => {
                     self.comparing = false;
@@ -436,6 +459,7 @@ impl JanusApp {
                     self.plan = Some(v);
                 }
                 Event::PlanFailed(e) => {
+                    let e = name_sides(&e, &(self.side_name(Side::Left), self.side_name(Side::Right)));
                     self.comparing = false;
                     self.exec = None;
                     self.tray_state = "warning";
@@ -485,7 +509,7 @@ impl JanusApp {
                     if let (Some(b), None) = (&b, &self.chat_link) { self.chat_link = Some(crate::net::chat_link(b)); }
                     self.chat_bot = b;
                 }
-                Event::Update(Ok(v)) => self.update = v,
+                Event::Update(Ok(v)) => if !self.updating && !self.updated { self.update = v },
                 Event::Update(Err(e)) => self.log(e),
                 Event::Updated(r) => {
                     self.updating = false;
@@ -550,7 +574,7 @@ impl eframe::App for JanusApp {
             let mut open = true;
             egui::Window::new("  Activity and problems").open(&mut open).default_width(560.0).default_height(260.0).show(ctx, |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, 18.0, self.logs.len(), |ui, range| {
-                    for l in &self.logs[range] { ui.label(RichText::new(l).small()); }
+                    for l in &self.logs[range] { ui.label(RichText::new(display(l)).small()); }
                 });
             });
             self.show_log = open;
@@ -656,14 +680,22 @@ impl JanusApp {
             .inner_margin(egui::Margin::same(10.0))
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
-                // Header
+                // Header: whose files these are, and which way they will go
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(self.side_name(side).to_uppercase()).small().color(theme::LIME).strong()).truncate());
+                    let (tag, hint) = match (self.mode, (self.direction == Direction::LeftToRight) == is_left) {
+                        (SyncMode::TwoWay, _) => ("BOTH WAYS", "Changes are copied in both directions"),
+                        (_, true) => ("FROM", "Files are copied from here"),
+                        (_, false) => ("TO", "Files are copied to here"),
+                    };
+                    let tag_color = if tag == "TO" { theme::SAND } else { theme::SAGE };
+                    ui.scope(|ui| chip(ui, tag, tag_color)).response.on_hover_text(hint);
+                });
                 ui.horizontal(|ui| {
                     let (scanning, (count, bytes), note) = {
                         let p = if is_left { &self.left } else { &self.right };
                         (p.scanning, p.totals, p.note.clone())
                     };
-                    ui.label(RichText::new(if is_left { "LEFT" } else { "RIGHT" }).small().color(theme::LIME).strong());
-                    ui.add_space(6.0);
                     if ui.add_enabled(!self.busy(), egui::Button::new("⊞ Open")).clicked() {
                         self.pick_folder(side);
                     }
@@ -689,7 +721,7 @@ impl JanusApp {
                 });
                 ui.label(RichText::new({
                     let p = if is_left { &self.left } else { &self.right };
-                    p.title()
+                    display(&p.title()).into_owned()
                 }).small().color(theme::TEXT_DIM));
                 ui.add_space(4.0);
 
@@ -739,7 +771,7 @@ impl JanusApp {
                             row.col(|ui| {
                                 let icon = if *is_dir { "▸" } else { "▫" };
                                 let color = kind.map(theme::action_color).unwrap_or(theme::TEXT);
-                                ui.label(RichText::new(format!("{icon} {rel}")).color(color));
+                                ui.label(RichText::new(format!("{icon} {}", display(rel))).color(color));
                             });
                             row.col(|ui| {
                                 if *is_dir {
@@ -763,7 +795,7 @@ impl JanusApp {
             if let Some(session) = self.remote.session.clone() {
                 for s in self.remote.shares.clone() {
                     let writable = s.access == Access::ReadWrite;
-                    let text = format!("▸ {}   {}", s.name, if writable { "read/write" } else { "read-only" });
+                    let text = format!("▸ {}   {}", display(&s.name), if writable { "read/write" } else { "read-only" });
                     if ui.add_enabled(!self.busy(), egui::Button::new(text).min_size(egui::vec2(ui.available_width(), 30.0))).clicked() {
                         self.remote.open = false;
                         self.set_source(Side::Right, Source::Remote { session: session.clone(), share: s.name, writable });
@@ -810,6 +842,7 @@ impl JanusApp {
         let mut open = self.show_preview;
         let mut run = false;
         let mut resolve: Option<(usize, Direction)> = None;
+        let names = (self.side_name(Side::Left), self.side_name(Side::Right));
         egui::Window::new(RichText::new("  Preview changes").strong()).open(&mut open).default_width(640.0).default_height(440.0).show(ctx, |ui| {
             let plan = &v.plan;
             let n = |k| plan.count(k);
@@ -830,14 +863,14 @@ impl JanusApp {
                         let (sym, col) = action_symbol(a.kind);
                         ui.label(RichText::new(sym).color(col).monospace());
                         if a.kind == ActionKind::Conflict {
-                            if ui.small_button("Left wins →").clicked() { resolve = Some((i, Direction::LeftToRight)); }
-                            if ui.small_button("← Right wins").clicked() { resolve = Some((i, Direction::RightToLeft)); }
+                            if ui.small_button(format!("Keep {} →", names.0)).clicked() { resolve = Some((i, Direction::LeftToRight)); }
+                            if ui.small_button(format!("← Keep {}", names.1)).clicked() { resolve = Some((i, Direction::RightToLeft)); }
                         } else {
                             ui.label(RichText::new(if a.direction == Direction::LeftToRight { "→" } else { "←" }).color(theme::TEXT_DIM));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(&a.detail).small().color(theme::TEXT_DIM));
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| { ui.add(egui::Label::new(&a.rel).truncate()); });
+                            ui.label(RichText::new(name_sides(&a.detail, &names)).small().color(theme::TEXT_DIM));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| { ui.add(egui::Label::new(display(&a.rel)).truncate()); });
                         });
                     });
                 }
@@ -1117,7 +1150,7 @@ impl JanusApp {
                         let cur = p.current();
                         if p.errors.load(std::sync::atomic::Ordering::Relaxed) > 0 { ui.label(RichText::new(format!("⚠ {}", p.errors.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::SAND)); }
                         if let Some(c) = cur.first() {
-                            ui.label(RichText::new(c).small().color(theme::TEXT_DIM).italics());
+                            ui.label(RichText::new(display(c)).small().color(theme::TEXT_DIM).italics());
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1156,6 +1189,11 @@ impl JanusApp {
                 });
             });
     }
+}
+
+/// The engine says "the left" and "the right"; people see the panel names.
+fn name_sides(text: &str, names: &(String, String)) -> String {
+    text.replace("the left", &names.0).replace("the right", &names.1)
 }
 
 fn action_symbol(kind: ActionKind) -> (&'static str, Color32) {

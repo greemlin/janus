@@ -53,7 +53,7 @@ Janus does exactly one thing and does it well: it compares two folders — a
 | System | Install | Other |
 |---|---|---|
 | Windows 10/11 (x64) | [**Janus-Setup-windows-x64.exe**](https://github.com/greemlin/janus/releases/latest/download/Janus-Setup-windows-x64.exe) | [portable .exe](https://github.com/greemlin/janus/releases/latest/download/janus-windows-x64.exe) |
-| macOS 11+ (Apple Silicon) | [**Janus-macos-arm64.dmg**](https://github.com/greemlin/janus/releases/latest/download/Janus-macos-arm64.dmg) | [.zip](https://github.com/greemlin/janus/releases/latest/download/Janus-macos-arm64.zip) |
+| macOS 11+ (Apple Silicon) | not published yet: [build it on a Mac](docs/BUILD.md) | — |
 | Linux (x64) | [**Janus-linux-x64.tar.gz**](https://github.com/greemlin/janus/releases/latest/download/Janus-linux-x64.tar.gz) | [single binary](https://github.com/greemlin/janus/releases/latest/download/janus-linux-x64) |
 
 These links always point to the newest version. All versions, with SHA-256

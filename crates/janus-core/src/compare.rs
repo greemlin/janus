@@ -35,10 +35,10 @@ pub fn plan(
     prev: Option<&TreeSnapshot>,
     opts: &CompareOptions,
 ) -> Result<SyncPlan, String> {
-    for (name, (snap, complete)) in [("left", left), ("right", right)] {
+    for (name, (snap, complete)) in [("the left", left), ("the right", right)] {
         if !complete && (mode != SyncMode::OneWayUpdate || snap.entries.is_empty()) {
             return Err(format!(
-                "The {name} side could not be read completely, so nothing was planned. \
+                "Some files could not be read ({name}), so nothing was planned. \
                  Fix the access problem and compare again (Update mode still works with partly readable folders)."
             ));
         }
@@ -237,8 +237,8 @@ pub fn plan_two_way(
                 let l_changed = p.map(|p| files_differ(l, p, opts)).unwrap_or(true);
                 let r_changed = p.map(|p| files_differ(r, p, opts)).unwrap_or(true);
                 match (l_changed, r_changed) {
-                    (true, false) => actions.push(overwrite(rel, l.size, Direction::LeftToRight, "left changed")),
-                    (false, true) => actions.push(overwrite(rel, r.size, Direction::RightToLeft, "right changed")),
+                    (true, false) => actions.push(overwrite(rel, l.size, Direction::LeftToRight, "changed")),
+                    (false, true) => actions.push(overwrite(rel, r.size, Direction::RightToLeft, "changed")),
                     _ => actions.push(conflict(rel, "both sides changed")),
                 }
             }

@@ -155,10 +155,14 @@ pub mod quic {
         Ok(endpoint)
     }
 
+    const MAX_CONNECTIONS: usize = 64;
+
     /// Serve connections until the endpoint is closed. Each connection may open
     /// several streams, which is how many files move at once.
     pub async fn serve(endpoint: Endpoint, ctx: Arc<HostContext>) {
         while let Some(incoming) = endpoint.accept().await {
+            // Strangers cannot pile up connections on a host that runs for days.
+            if endpoint.open_connections() > MAX_CONNECTIONS { incoming.refuse(); continue; }
             let ctx = ctx.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };

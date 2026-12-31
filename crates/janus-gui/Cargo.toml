@@ -32,6 +32,9 @@ semver = "1"
 self-replace = "1"
 mdns-sd = "0.11"
 if-addrs = "0.13"
+ttf-parser = "0.25"
+unicode-bidi = "0.3"
+ar-reshaper = "1"
 rand.workspace = true
 
 [build-dependencies]

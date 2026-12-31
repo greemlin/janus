@@ -174,6 +174,11 @@ async fn stream_out<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Login messages must arrive promptly, or the stream is dropped.
+async fn read_login<S: AsyncRead + Unpin>(s: &mut S) -> anyhow::Result<Message> {
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(20), read_msg(s)).await.map_err(|_| anyhow::anyhow!("login timed out"))??)
+}
+
 /// Serve one authenticated stream to completion. `binding` identifies the
 /// encrypted channel it runs on.
 pub async fn serve_connection<S>(mut stream: S, binding: [u8; 32], ctx: Arc<HostContext>) -> anyhow::Result<()>
@@ -181,7 +186,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let s = &mut stream;
-    let (client_id, client_name, client_nonce) = match read_msg(s).await? {
+    let (client_id, client_name, client_nonce) = match read_login(s).await? {
         Message::ClientHello { version, device_id, name, nonce } => {
             if version != PROTOCOL_VERSION {
                 write_msg(s, &Message::AuthResult {
@@ -203,7 +208,7 @@ where
         nonce: server_nonce,
         sig: sig_to_vec(&ctx.identity.sign(&transcript("host", &client_nonce, &my_id, &client_id, &binding))),
     }).await?;
-    let Message::ClientAuth { sig } = read_msg(s).await? else { anyhow::bail!("expected ClientAuth") };
+    let Message::ClientAuth { sig } = read_login(s).await? else { anyhow::bail!("expected ClientAuth") };
     let good = vec_to_sig(&sig).is_some_and(|sig| {
         Identity::verify(&client_id, &transcript("client", &server_nonce, &client_id, &my_id, &binding), &sig)
     });
