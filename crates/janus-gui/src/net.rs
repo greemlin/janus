@@ -26,10 +26,12 @@ fn get(url: &str) -> Option<String> {
 
 /// The address the internet sees. Asks a public "what is my IP" service.
 pub fn public_ip() -> Option<Ipv4Addr> {
+    if let Ok(v) = std::env::var("JANUS_PUBLIC_IP") { return v.parse().ok(); } // tests, screenshots
     ["https://api.ipify.org", "https://checkip.amazonaws.com"].iter().find_map(|u| get(u)?.parse().ok())
 }
 
 pub fn chat_bot() -> Option<String> {
+    if let Ok(v) = std::env::var("JANUS_CHAT_BOT") { return valid_bot(&v); } // tests, private bots
     get(BOT_FILE).and_then(|s| valid_bot(&s))
 }
 
