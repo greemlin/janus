@@ -1,14 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
     <linearGradient id="janus-bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#3A352D" />
-      <stop offset="100%" stop-color="#1F1C17" />
+      <stop offset="0%" stop-color="#34546A" />
+      <stop offset="100%" stop-color="#273F4F" />
     </linearGradient>
     <linearGradient id="janus-ring" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#DCBF85" />
-      <stop offset="35%" stop-color="#DDD78D" />
-      <stop offset="70%" stop-color="#8B635C" />
-      <stop offset="100%" stop-color="#93A29B" />
+      <stop offset="0%" stop-color="#447D9B" />
+      <stop offset="35%" stop-color="#FE7743" />
+      <stop offset="70%" stop-color="#447D9B" />
+      <stop offset="100%" stop-color="#D7D7D7" />
     </linearGradient>
     <filter id="neon-glow" x="-25%" y="-25%" width="150%" height="150%">
       <feGaussianBlur stdDeviation="8" result="blur" />
@@ -28,13 +28,13 @@
     <!-- Right profile (facing right) -->
     <path d="M288 128 C356 128 400 174 400 232 L400 252 L420 276 L398 294 L398 334 C398 366 370 388 328 388 C284 388 250 354 236 306" />
     <!-- Overlapping bidirectional sync loop -->
-    <path d="M214 150 C276 150 318 196 318 262 C318 324 276 368 224 368" stroke="#DDD78D" stroke-width="11" />
-    <path d="M298 150 C236 150 194 196 194 262 C194 324 236 368 288 368" stroke="#8B635C" stroke-width="11" />
+    <path d="M214 150 C276 150 318 196 318 262 C318 324 276 368 224 368" stroke="#FE7743" stroke-width="11" />
+    <path d="M298 150 C236 150 194 196 194 262 C194 324 236 368 288 368" stroke="#447D9B" stroke-width="11" />
   </g>
 
   <!-- Eyes + directional cues -->
-  <polygon points="154,232 184,246 154,260" fill="#DCBF85" />
-  <polygon points="358,232 328,246 358,260" fill="#93A29B" />
-  <polygon points="224,296 242,264 260,296" fill="#8B635C" />
-  <polygon points="252,216 270,248 288,216" fill="#DDD78D" />
+  <polygon points="154,232 184,246 154,260" fill="#447D9B" />
+  <polygon points="358,232 328,246 358,260" fill="#D7D7D7" />
+  <polygon points="224,296 242,264 260,296" fill="#447D9B" />
+  <polygon points="252,216 270,248 288,216" fill="#FE7743" />
 </svg>

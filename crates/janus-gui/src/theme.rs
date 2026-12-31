@@ -1,27 +1,26 @@
 //! The custom Janus visual theme.
 //!
-//! A warm dark theme built from the five-colour Janus palette: soft rounded
-//! panels, clay for primary actions, lime for progress and new files, sand for
-//! warnings, and generous spacing.
+//! A navy theme built from the four-colour Janus palette: orange for primary
+//! actions, blue for secondary ones, light grey for warnings.
 
 use egui::{Color32, Rounding, Stroke, Visuals};
 
-// ---- Palette: DDD78D · DCBF85 · 8B635C · 60594D · 93A29B ----
-pub const LIME: Color32 = Color32::from_rgb(0xDD, 0xD7, 0x8D); // highlights, new files
-pub const SAND: Color32 = Color32::from_rgb(0xDC, 0xBF, 0x85); // warnings, overwrites
-pub const CLAY: Color32 = Color32::from_rgb(0x8B, 0x63, 0x5C); // primary buttons
-pub const STONE: Color32 = Color32::from_rgb(0x60, 0x59, 0x4D); // secondary buttons, lines
-pub const SAGE: Color32 = Color32::from_rgb(0x93, 0xA2, 0x9B); // section labels, details
+// ---- Palette: FE7743 · 273F4F · 447D9B · D7D7D7 ----
+pub const ORANGE: Color32 = Color32::from_rgb(0xFE, 0x77, 0x43); // primary buttons, progress
+pub const PANEL_ALT: Color32 = Color32::from_rgb(0x27, 0x3F, 0x4F); // controls, table stripes
+pub const BLUE: Color32 = Color32::from_rgb(0x44, 0x7D, 0x9B); // secondary buttons, lines
+pub const LIGHT: Color32 = Color32::from_rgb(0xD7, 0xD7, 0xD7); // warnings, overwrites
 
 // Shades derived from the palette.
-pub const ROSE: Color32 = Color32::from_rgb(0xD6, 0x9C, 0x92); // CLAY, light enough to read as text
-pub const BG: Color32 = Color32::from_rgb(0x22, 0x1F, 0x1A);
-pub const PANEL: Color32 = Color32::from_rgb(0x2D, 0x29, 0x23);
-pub const PANEL_ALT: Color32 = Color32::from_rgb(0x3A, 0x35, 0x2D);
-pub const HOVER: Color32 = Color32::from_rgb(0x4C, 0x46, 0x3C);
-pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xF0, 0xE0);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0xB8, 0xB5, 0xA6);
-pub const SEPARATOR: Color32 = Color32::from_rgb(0x4C, 0x46, 0x3C);
+pub const SKY: Color32 = Color32::from_rgb(0x8C, 0xC4, 0xE0); // BLUE, light enough to read as text
+pub const MIST: Color32 = Color32::from_rgb(0x9D, 0xB6, 0xC4); // section labels
+pub const CORAL: Color32 = Color32::from_rgb(0xFF, 0xA0, 0x7C); // ORANGE for text: deletions
+pub const BG: Color32 = Color32::from_rgb(0x14, 0x21, 0x2A); // window background
+pub const PANEL: Color32 = Color32::from_rgb(0x1C, 0x2E, 0x3A); // panels
+pub const HOVER: Color32 = Color32::from_rgb(0x34, 0x54, 0x6A); // hovered controls
+pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF4, 0xF5); // text
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0xB4, 0xC2, 0xCB); // secondary text
+pub const SEPARATOR: Color32 = Color32::from_rgb(0x34, 0x54, 0x6A); // lines
 
 /// Apply the Janus theme to an egui context.
 pub fn apply(ctx: &egui::Context) {
@@ -31,7 +30,7 @@ pub fn apply(ctx: &egui::Context) {
     visuals.override_text_color = Some(TEXT);
     visuals.panel_fill = BG;
     visuals.window_fill = PANEL;
-    visuals.extreme_bg_color = Color32::from_rgb(0x1C, 0x19, 0x15);
+    visuals.extreme_bg_color = Color32::from_rgb(0x10, 0x1B, 0x23);
     visuals.faint_bg_color = PANEL_ALT;
     visuals.window_rounding = Rounding::same(12.0);
     visuals.window_stroke = Stroke::new(1.0f32, SEPARATOR);
@@ -41,17 +40,17 @@ pub fn apply(ctx: &egui::Context) {
 
     visuals.widgets.inactive.bg_fill = PANEL_ALT;
     visuals.widgets.inactive.weak_bg_fill = PANEL_ALT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0f32, STONE);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0f32, BLUE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0f32, TEXT);
     visuals.widgets.inactive.rounding = Rounding::same(8.0);
 
     visuals.widgets.hovered.bg_fill = HOVER;
     visuals.widgets.hovered.weak_bg_fill = HOVER;
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5f32, LIME);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5f32, SKY);
     visuals.widgets.hovered.rounding = Rounding::same(8.0);
 
-    visuals.widgets.active.bg_fill = STONE;
-    visuals.widgets.active.weak_bg_fill = STONE;
+    visuals.widgets.active.bg_fill = BLUE;
+    visuals.widgets.active.weak_bg_fill = BLUE;
     visuals.widgets.active.fg_stroke = Stroke::new(1.5f32, Color32::WHITE);
     visuals.widgets.active.rounding = Rounding::same(8.0);
 
@@ -59,11 +58,11 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.open.weak_bg_fill = PANEL_ALT;
     visuals.widgets.open.fg_stroke = Stroke::new(1.0f32, TEXT);
 
-    visuals.selection.bg_fill = STONE.gamma_multiply(0.55);
-    visuals.selection.stroke = Stroke::new(1.0f32, LIME);
-    visuals.hyperlink_color = LIME;
-    visuals.warn_fg_color = SAND;
-    visuals.error_fg_color = ROSE;
+    visuals.selection.bg_fill = BLUE.gamma_multiply(0.55);
+    visuals.selection.stroke = Stroke::new(1.0f32, SKY);
+    visuals.hyperlink_color = SKY;
+    visuals.warn_fg_color = LIGHT;
+    visuals.error_fg_color = CORAL;
 
     ctx.set_visuals(visuals);
 
@@ -90,11 +89,11 @@ pub fn apply(ctx: &egui::Context) {
 pub fn action_color(kind: janus_core::model::ActionKind) -> Color32 {
     use janus_core::model::ActionKind::*;
     match kind {
-        CopyNew => LIME,
-        Overwrite => SAND,
-        Delete | DeleteDir => ROSE,
+        CopyNew => SKY,
+        Overwrite => LIGHT,
+        Delete | DeleteDir => CORAL,
         CreateDir => TEXT_DIM,
-        Conflict => ROSE,
+        Conflict => CORAL,
         Skip => TEXT_DIM,
     }
 }

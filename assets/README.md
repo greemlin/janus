@@ -9,11 +9,10 @@ regenerating assets. The desktop build wires `dist/icon.ico` (Windows),
 packaging config.
 
 ## Color Tokens
-- Deep Stone (background, derived from #60594D): `#1F1C17`
-- Sand: `#DCBF85`
-- Lime: `#DDD78D`
-- Clay: `#8B635C`
-- Sage: `#93A29B`
+- Navy (background): `#273F4F`
+- Blue: `#447D9B`
+- Orange: `#FE7743`
+- Light grey: `#D7D7D7`
 
 ## Regenerating assets
 ```bash

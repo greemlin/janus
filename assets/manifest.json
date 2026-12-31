@@ -1,11 +1,11 @@
 {
   "name": "Janus",
   "palette": {
-    "background": "#1F1C17",
-    "sand": "#DCBF85",
-    "lime": "#DDD78D",
-    "clay": "#8B635C",
-    "sage": "#93A29B"
+    "background": "#273F4F",
+    "sand": "#447D9B",
+    "lime": "#FE7743",
+    "clay": "#447D9B",
+    "sage": "#D7D7D7"
   },
   "targets": {
     "windows": ["svg/janus-icon.svg", "svg/janus-mark.svg"],

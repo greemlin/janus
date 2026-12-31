@@ -619,10 +619,10 @@ impl JanusApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Primary actions
                         let can_run = self.plan.as_ref().is_some_and(|p| p.runnable > 0) && !self.busy();
-                        if accent_button(ui, "Synchronize", theme::CLAY, can_run).clicked() {
+                        if accent_button(ui, "Synchronize", theme::ORANGE, can_run).clicked() {
                             self.run_sync();
                         }
-                        if accent_button(ui, "Compare", theme::SAND, !self.busy()).clicked() {
+                        if accent_button(ui, "Compare", theme::LIGHT, !self.busy()).clicked() {
                             self.compare();
                         }
                         if ui.checkbox(&mut self.exact_content, RichText::new("Exact").small()).on_hover_text("Also compare file contents (BLAKE3). Slower, but certain.").changed() { self.plan = None; }
@@ -636,8 +636,8 @@ impl JanusApp {
                             }
                         }
                         let host_label = if self.host.running { "⇄ Hosting" } else { "⇄ Host" };
-                        let host_col = if self.host.running { theme::CLAY } else { theme::PANEL_ALT };
-                        if ui.add(egui::Button::new(RichText::new(host_label).color(theme::TEXT))
+                        let host_col = if self.host.running { theme::ORANGE } else { theme::PANEL_ALT };
+                        if ui.add(egui::Button::new(RichText::new(host_label).color(if self.host.running { theme::BG } else { theme::TEXT }))
                             .fill(host_col).rounding(Rounding::same(8.0))).clicked()
                         {
                             self.host.show_window = !self.host.show_window;
@@ -649,7 +649,7 @@ impl JanusApp {
 
     fn mode_button(&mut self, ui: &mut egui::Ui, mode: SyncMode, label: &str) {
         let selected = self.mode == mode;
-        let fill = if selected { theme::LIME } else { theme::PANEL_ALT };
+        let fill = if selected { theme::SKY } else { theme::PANEL_ALT };
         let text = if selected { theme::BG } else { theme::TEXT_DIM };
         if ui.add(egui::Button::new(RichText::new(label).color(text)).fill(fill).rounding(Rounding::same(7.0))).clicked() {
             self.mode = mode;
@@ -682,13 +682,13 @@ impl JanusApp {
                 ui.set_min_height(ui.available_height());
                 // Header: whose files these are, and which way they will go
                 ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(RichText::new(self.side_name(side).to_uppercase()).small().color(theme::LIME).strong()).truncate());
+                    ui.add(egui::Label::new(RichText::new(self.side_name(side).to_uppercase()).small().color(theme::SKY).strong()).truncate());
                     let (tag, hint) = match (self.mode, (self.direction == Direction::LeftToRight) == is_left) {
                         (SyncMode::TwoWay, _) => ("BOTH WAYS", "Changes are copied in both directions"),
                         (_, true) => ("FROM", "Files are copied from here"),
                         (_, false) => ("TO", "Files are copied to here"),
                     };
-                    let tag_color = if tag == "TO" { theme::SAND } else { theme::SAGE };
+                    let tag_color = if tag == "TO" { theme::LIGHT } else { theme::MIST };
                     ui.scope(|ui| chip(ui, tag, tag_color)).response.on_hover_text(hint);
                 });
                 ui.horizontal(|ui| {
@@ -709,13 +709,13 @@ impl JanusApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if scanning {
-                            ui.add(egui::Spinner::new().color(theme::LIME));
+                            ui.add(egui::Spinner::new().color(theme::SKY));
                             ui.label(RichText::new("scanning…").small().color(theme::TEXT_DIM));
                         } else {
                             ui.label(RichText::new(format!("{count} files · {}", human_bytes(bytes))).small().color(theme::TEXT_DIM));
                         }
                         if !note.is_empty() {
-                            ui.label(RichText::new("⚠ incomplete").small().color(theme::SAND)).on_hover_text(note);
+                            ui.label(RichText::new("⚠ incomplete").small().color(theme::LIGHT)).on_hover_text(note);
                         }
                     });
                 });
@@ -730,7 +730,7 @@ impl JanusApp {
                     let p = if is_left { &mut self.left } else { &mut self.right };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("⚲").small());
-                        ui.add(egui::TextEdit::singleline(&mut p.filter).hint_text(RichText::new("filter…").color(theme::STONE.gamma_multiply(1.5))).desired_width(f32::INFINITY)).changed().then(|| p.refilter());
+                        ui.add(egui::TextEdit::singleline(&mut p.filter).hint_text(RichText::new("filter…").color(theme::BLUE.gamma_multiply(1.5))).desired_width(f32::INFINITY)).changed().then(|| p.refilter());
                     });
                 }
                 ui.add_space(4.0);
@@ -788,7 +788,7 @@ impl JanusApp {
     fn remote_controls(&mut self, ui: &mut egui::Ui) {
         egui::Frame::default().fill(theme::PANEL_ALT).rounding(Rounding::same(10.0)).inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("REMOTE COMPUTER").small().strong().color(theme::SAGE));
+            ui.label(RichText::new("REMOTE COMPUTER").small().strong().color(theme::MIST));
             if !self.remote.status.is_empty() {
                 ui.label(RichText::new(&self.remote.status).small().color(theme::TEXT));
             }
@@ -811,7 +811,7 @@ impl JanusApp {
             let peers: Vec<_> = self.peers.lock().values().filter(|p| p.device_id != Some(me)).cloned().collect();
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Pairing code").small().color(theme::TEXT_DIM));
-                ui.add(egui::TextEdit::singleline(&mut self.remote.code).desired_width(110.0).hint_text(RichText::new("first time only").color(theme::STONE.gamma_multiply(1.5))));
+                ui.add(egui::TextEdit::singleline(&mut self.remote.code).desired_width(110.0).hint_text(RichText::new("first time only").color(theme::BLUE.gamma_multiply(1.5))));
             });
             let enabled = !self.remote.connecting && !self.busy();
             ui.label(RichText::new(if peers.is_empty() { "Looking for computers on this network..." } else { "On this network" }).small().color(theme::TEXT_DIM));
@@ -819,15 +819,15 @@ impl JanusApp {
                 let Some(ip) = p.addresses.iter().find(|a| a.is_ipv4()) else { continue };
                 let addr = format!("{ip}:{}", p.port);
                 ui.horizontal(|ui| {
-                    if accent_button(ui, "Connect", theme::CLAY, enabled).clicked() { self.connect_remote(addr.clone()); }
+                    if accent_button(ui, "Connect", theme::ORANGE, enabled).clicked() { self.connect_remote(addr.clone()); }
                     ui.label(RichText::new(&p.name).strong());
                     ui.label(RichText::new(&addr).small().color(theme::TEXT_DIM));
                 });
             }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Or by address").small().color(theme::TEXT_DIM));
-                ui.add(egui::TextEdit::singleline(&mut self.remote.addr).desired_width(170.0).hint_text(RichText::new("203.0.113.5:9777").color(theme::STONE.gamma_multiply(1.5))));
-                if accent_button(ui, "Connect", theme::CLAY, enabled && !self.remote.addr.trim().is_empty()).clicked() {
+                ui.add(egui::TextEdit::singleline(&mut self.remote.addr).desired_width(170.0).hint_text(RichText::new("203.0.113.5:9777").color(theme::BLUE.gamma_multiply(1.5))));
+                if accent_button(ui, "Connect", theme::ORANGE, enabled && !self.remote.addr.trim().is_empty()).clicked() {
                     let a = self.remote.addr.trim();
                     let a = if a.contains(':') { a.to_string() } else { format!("{a}:9777") };
                     self.connect_remote(a);
@@ -847,10 +847,10 @@ impl JanusApp {
             let plan = &v.plan;
             let n = |k| plan.count(k);
             ui.horizontal(|ui| {
-                chip(ui, &format!("{} new", n(ActionKind::CopyNew)), theme::LIME);
-                chip(ui, &format!("{} overwrite", n(ActionKind::Overwrite)), theme::SAND);
-                chip(ui, &format!("{} delete", n(ActionKind::Delete) + n(ActionKind::DeleteDir)), theme::ROSE);
-                chip(ui, &format!("{} conflict", n(ActionKind::Conflict)), theme::ROSE);
+                chip(ui, &format!("{} new", n(ActionKind::CopyNew)), theme::SKY);
+                chip(ui, &format!("{} overwrite", n(ActionKind::Overwrite)), theme::LIGHT);
+                chip(ui, &format!("{} delete", n(ActionKind::Delete) + n(ActionKind::DeleteDir)), theme::CORAL);
+                chip(ui, &format!("{} conflict", n(ActionKind::Conflict)), theme::CORAL);
                 ui.label(RichText::new(format!("{} to transfer", human_bytes(plan.bytes_to_copy()))).color(theme::TEXT_DIM).small());
             });
             ui.separator();
@@ -877,9 +877,9 @@ impl JanusApp {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                run = accent_button(ui, "Synchronize now", theme::CLAY, v.runnable > 0 && !self.busy()).clicked();
+                run = accent_button(ui, "Synchronize now", theme::ORANGE, v.runnable > 0 && !self.busy()).clicked();
                 if plan.has_conflicts() {
-                    ui.label(RichText::new("⚠ Unresolved conflicts are left untouched").small().color(theme::SAND));
+                    ui.label(RichText::new("⚠ Unresolved conflicts are left untouched").small().color(theme::LIGHT));
                 }
             });
         });
@@ -916,7 +916,7 @@ impl JanusApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Fingerprint:").small().color(theme::TEXT_DIM));
                     ui.label(RichText::new(fingerprint(&self.identity.device_id()))
-                        .small().monospace().color(theme::LIME));
+                        .small().monospace().color(theme::SKY));
                 });
                 ui.separator();
                 self.address_rows(ui);
@@ -928,11 +928,11 @@ impl JanusApp {
                     ui.add_enabled(!self.host.running,
                         egui::TextEdit::singleline(&mut self.host.bind_addr).desired_width(150.0));
                     if !self.host.running {
-                        if accent_button(ui, "Start hosting", theme::CLAY, true).clicked() {
+                        if accent_button(ui, "Start hosting", theme::ORANGE, true).clicked() {
                             self.start_host();
                         }
                     } else {
-                        ui.label(RichText::new("● live").small().color(theme::SAGE).strong());
+                        ui.label(RichText::new("● live").small().color(theme::MIST).strong());
                         if ui.button("Stop").clicked() { self.stop_host(); }
                     }
                 });
@@ -944,11 +944,11 @@ impl JanusApp {
                     ui.separator();
                     // Pairing code
                     ui.horizontal(|ui| {
-                        if accent_button(ui, "Generate pairing code", theme::SAND, true).clicked() {
+                        if accent_button(ui, "Generate pairing code", theme::LIGHT, true).clicked() {
                             self.generate_code();
                         }
                         if let Some(code) = &self.host.active_code {
-                            ui.label(RichText::new(code).heading().strong().color(theme::SAND));
+                            ui.label(RichText::new(code).heading().strong().color(theme::LIGHT));
                             if ui.button("❐").on_hover_text("Copy").clicked() {
                                 ui.output_mut(|o| o.copied_text = code.replace('-', ""));
                             }
@@ -959,12 +959,12 @@ impl JanusApp {
 
                     ui.separator();
                     // Shared folders
-                    ui.label(RichText::new("SHARED FOLDERS").small().strong().color(theme::SAGE));
+                    ui.label(RichText::new("SHARED FOLDERS").small().strong().color(theme::MIST));
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.host.new_share_name)
-                            .desired_width(130.0).hint_text(RichText::new("share name (optional)").color(theme::STONE.gamma_multiply(1.5))));
+                            .desired_width(130.0).hint_text(RichText::new("share name (optional)").color(theme::BLUE.gamma_multiply(1.5))));
                         ui.checkbox(&mut self.host.new_share_rw, RichText::new("writable").small());
-                        if accent_button(ui, "⊞ Add folder", theme::STONE, true).clicked() {
+                        if accent_button(ui, "⊞ Add folder", theme::BLUE, true).clicked() {
                             self.add_share();
                         }
                     });
@@ -979,7 +979,7 @@ impl JanusApp {
                                 ui.horizontal(|ui| {
                                     let acc = match s.access {
                                         Access::ReadOnly => ("ro", theme::TEXT_DIM),
-                                        Access::ReadWrite => ("rw", theme::SAND),
+                                        Access::ReadWrite => ("rw", theme::LIGHT),
                                     };
                                     ui.label(RichText::new(&s.name).color(theme::TEXT).strong());
                                     ui.label(RichText::new(acc.0).small().color(acc.1));
@@ -1001,7 +1001,7 @@ impl JanusApp {
 
                     ui.separator();
                     // Paired devices
-                    ui.label(RichText::new("PAIRED DEVICES").small().strong().color(theme::SAGE));
+                    ui.label(RichText::new("PAIRED DEVICES").small().strong().color(theme::MIST));
                     if let Some(c) = self.host.ctx.clone() {
                         let devices = c.trust.lock().list();
                         if devices.is_empty() {
@@ -1036,14 +1036,14 @@ impl JanusApp {
 
     /// The addresses to read out or paste to the other person.
     fn address_rows(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("YOUR IP ADDRESS").small().strong().color(theme::SAGE));
+        ui.label(RichText::new("YOUR IP ADDRESS").small().strong().color(theme::MIST));
         let port = self.host.bind_addr.rsplit(':').next().unwrap_or("9777").to_string();
         let mut rows: Vec<(std::net::Ipv4Addr, &str)> = self.ips.0.iter().map(|(a, vpn)| (*a, if *vpn { "VPN" } else { "same network" })).collect();
         if let Some(p) = self.ips.1 { rows.push((p, "internet")); }
         for (ip, kind) in rows {
             let addr = format!("{ip}:{port}");
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&addr).strong().color(theme::LIME));
+                ui.label(RichText::new(&addr).strong().color(theme::SKY));
                 ui.label(RichText::new(kind).small().color(theme::TEXT_DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("Copy").clicked() { ui.output_mut(|o| o.copied_text = addr.clone()); }
@@ -1096,11 +1096,11 @@ impl JanusApp {
             };
             ui.label("Send this link to the other person. You both open it and press Start. That is all: whatever one writes, the other receives.");
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(&link).small().color(theme::LIME)).wrap());
+            ui.add(egui::Label::new(RichText::new(&link).small().color(theme::SKY)).wrap());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if accent_button(ui, "Open in Telegram", theme::CLAY, true).clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(&link)); }
-                if accent_button(ui, "Copy link", theme::SAND, true).clicked() { ui.output_mut(|o| o.copied_text = link.clone()); }
+                if accent_button(ui, "Open in Telegram", theme::ORANGE, true).clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(&link)); }
+                if accent_button(ui, "Copy link", theme::LIGHT, true).clicked() { ui.output_mut(|o| o.copied_text = link.clone()); }
                 if ui.button("New link").clicked() { self.chat_link = Some(crate::net::chat_link(&bot)); }
             });
             ui.label(RichText::new("The link admits two people, so keep it private. Messages pass through the Janus bot; do not send passwords.").small().color(theme::TEXT_DIM));
@@ -1122,9 +1122,9 @@ impl JanusApp {
                 ui.horizontal(|ui| {
                     // tray-state dot
                     let (dot, label) = match self.tray_state {
-                        "syncing" => (theme::LIME, "Syncing"),
-                        "synced" => (theme::LIME, "Up to date"),
-                        "warning" => (theme::SAND, "Attention"),
+                        "syncing" => (theme::SKY, "Syncing"),
+                        "synced" => (theme::SKY, "Up to date"),
+                        "warning" => (theme::LIGHT, "Attention"),
                         _ => (theme::TEXT_DIM, "Idle"),
                     };
                     ui.label(RichText::new("●").color(dot));
@@ -1137,18 +1137,18 @@ impl JanusApp {
                         let frac = p.fraction();
                         ui.add(egui::ProgressBar::new(frac)
                             .desired_width(180.0)
-                            .fill(theme::CLAY)
+                            .fill(theme::ORANGE)
                             .text(RichText::new(format!("{:.0}%", frac * 100.0)).small()));
                         ui.label(RichText::new(format!("{} / {}",
                             p.done_files.load(std::sync::atomic::Ordering::Relaxed),
                             p.total_files.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::TEXT_DIM));
-                        ui.label(RichText::new(human_bytes(p.done_bytes.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::LIME));
+                        ui.label(RichText::new(human_bytes(p.done_bytes.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::SKY));
                         ui.separator();
-                        ui.label(RichText::new(format!("⚡ {}", human_throughput(p.throughput_bps()))).small().color(theme::LIME));
+                        ui.label(RichText::new(format!("⚡ {}", human_throughput(p.throughput_bps()))).small().color(theme::SKY));
                         let eta = p.eta_secs().map(human_duration).unwrap_or_else(|| "—".into());
                         ui.label(RichText::new(format!("ETA {eta}")).small().color(theme::TEXT_DIM));
                         let cur = p.current();
-                        if p.errors.load(std::sync::atomic::Ordering::Relaxed) > 0 { ui.label(RichText::new(format!("⚠ {}", p.errors.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::SAND)); }
+                        if p.errors.load(std::sync::atomic::Ordering::Relaxed) > 0 { ui.label(RichText::new(format!("⚠ {}", p.errors.load(std::sync::atomic::Ordering::Relaxed))).small().color(theme::LIGHT)); }
                         if let Some(c) = cur.first() {
                             ui.label(RichText::new(display(c)).small().color(theme::TEXT_DIM).italics());
                         }
@@ -1175,10 +1175,10 @@ impl JanusApp {
                             self.limits_button(ui);
                             if ui.button("Activity").clicked() { self.show_log = !self.show_log; }
                             if self.updated {
-                                if accent_button(ui, "Restart to finish update", theme::CLAY, true).clicked() { crate::update::restart(&self.exe); }
+                                if accent_button(ui, "Restart to finish update", theme::ORANGE, true).clicked() { crate::update::restart(&self.exe); }
                             } else if let Some(v) = self.update.clone() {
                                 let label = if self.updating { "Updating...".to_string() } else { format!("Update to {v}") };
-                                if accent_button(ui, &label, theme::STONE, !self.updating).clicked() {
+                                if accent_button(ui, &label, theme::BLUE, !self.updating).clicked() {
                                     self.updating = true;
                                     let tx = self.tx.clone();
                                     std::thread::spawn(move || tx.send(Event::Updated(crate::update::install(&v))));
@@ -1198,11 +1198,11 @@ fn name_sides(text: &str, names: &(String, String)) -> String {
 
 fn action_symbol(kind: ActionKind) -> (&'static str, Color32) {
     match kind {
-        ActionKind::CopyNew => ("[+]", theme::LIME),
-        ActionKind::Overwrite => ("[~]", theme::SAND),
-        ActionKind::Delete | ActionKind::DeleteDir => ("[-]", theme::ROSE),
+        ActionKind::CopyNew => ("[+]", theme::SKY),
+        ActionKind::Overwrite => ("[~]", theme::LIGHT),
+        ActionKind::Delete | ActionKind::DeleteDir => ("[-]", theme::CORAL),
         ActionKind::CreateDir => ("[d]", theme::TEXT_DIM),
-        ActionKind::Conflict => ("[!]", theme::ROSE),
+        ActionKind::Conflict => ("[!]", theme::CORAL),
         ActionKind::Skip => ("[=]", theme::TEXT_DIM),
     }
 }
@@ -1210,7 +1210,7 @@ fn action_symbol(kind: ActionKind) -> (&'static str, Color32) {
 fn accent_button(ui: &mut egui::Ui, label: &str, color: Color32, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
-        egui::Button::new(RichText::new(label).color(if color == theme::SAND || color == theme::LIME { theme::BG } else { Color32::WHITE }).strong())
+        egui::Button::new(RichText::new(label).color(if color != theme::BLUE { theme::BG } else { Color32::WHITE }).strong())
             .fill(if enabled { color } else { color.gamma_multiply(0.4) })
             .rounding(Rounding::same(8.0)),
     )

@@ -99,7 +99,7 @@ been no external security audit.
   the system when a name needs them. `display` joins Arabic and orders right-to-left text. Complex
   scripts such as Hindi are readable but not perfectly shaped.
 - **net.rs**: local, VPN and public addresses (public from api.ipify.org), chat link.
-- **theme.rs**: palette `#DDD78D #DCBF85 #8B635C #60594D #93A29B`.
+- **theme.rs**: palette `#FE7743 #273F4F #447D9B #D7D7D7`.
 
 Environment variables for testing: `JANUS_PUBLIC_IP`, `JANUS_CHAT_BOT`, `JANUS_LEFT`, `JANUS_RIGHT`, `JANUS_NAME`, `JANUS_WIN_SIZE`,
 `JANUS_UI_SCALE`.
