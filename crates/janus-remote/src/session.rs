@@ -270,6 +270,7 @@ async fn send_file<S: AsyncWrite + Unpin>(stream: &mut S, path: &Path, offset: u
 
 /// Host side: receive a pushed file into `path` using temp + atomic rename,
 /// verifying the BLAKE3 and preserving mtime.
+#[allow(deprecated)]
 async fn recv_file<S: AsyncRead + Unpin>(stream: &mut S, path: &Path, _size: u64, expect_hash: &str, mtime: i64) -> anyhow::Result<()> {
     // Note: PutReady is sent by the higher-level flow in the client helper; here
     // we read chunks directly since the host already resolved the path.
@@ -386,6 +387,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
 
     /// Pull a file from the host into `dest`, resuming from any existing partial,
     /// using temp + atomic rename and verifying integrity.
+    #[allow(deprecated)]
     pub async fn get_file(&mut self, share: &str, rel: &str, dest: &Path) -> anyhow::Result<u64> {
         use tokio::io::AsyncWriteExt;
         let partial = dest.with_extension("janus-partial");

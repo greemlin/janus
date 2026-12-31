@@ -50,6 +50,7 @@ fn roots_for<'a>(
 
 /// Copy a single file safely: temp file on destination volume + atomic rename,
 /// preserving the source modified time.
+#[allow(deprecated)]
 fn copy_file_atomic(src: &Path, dst: &Path) -> io::Result<u64> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;

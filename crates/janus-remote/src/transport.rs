@@ -125,6 +125,7 @@ pub mod quic {
         }
     }
 
+    #[allow(deprecated)]
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
         Arc::new(rustls::crypto::ring::default_provider())
     }
